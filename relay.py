@@ -1,0 +1,178 @@
+"""Forward player poses and page state over loopback or a private IPv4 network."""
+
+import argparse
+import ipaddress
+import re
+import socket
+import time
+from pathlib import Path
+
+
+MAX_PACKET_BYTES = 256
+MAX_LAYOUT_BYTES = 1024
+POLL_SECONDS = 0.025
+LAYOUT_RESEND_SECONDS = 0.5
+HELLO = b"SACH0\n"
+HELLO_ACK = b"SACH1\n"
+MAP = re.compile(rb"/Game/Maps/Slender/[A-Za-z0-9_]+")
+LAYOUT_HEADER = re.compile(rb"(PGR2|PGL2|PGT2)\t[0-9]{1,24}\t[0-9]{1,24}\t([0-9]{1,3})")
+PRIVATE_NETWORKS = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+
+
+def private_ipv4(value: str) -> str:
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError as error:
+        raise argparse.ArgumentTypeError("expected an IPv4 address") from error
+    if not (address.is_loopback or any(address in network for network in PRIVATE_NETWORKS)):
+        raise argparse.ArgumentTypeError("use a private managed IPv4 address or loopback")
+    return str(address)
+
+
+def is_pose(packet: bytes) -> bool:
+    if not 0 < len(packet) <= MAX_PACKET_BYTES or not packet.endswith(b"\n"):
+        return False
+    fields = packet[:-1].split(b"\t")
+    if len(fields) == 8 and fields[0] == b"SAC2":
+        yaw, active = fields[6:]
+        try:
+            if not -360 <= float(yaw) <= 360 or active not in (b"0", b"1"):
+                return False
+        except ValueError:
+            return False
+        fields = fields[:6]
+    elif len(fields) != 6 or fields[0] != b"SAC1":
+        return False
+    _, sequence, map_path, *position = fields
+    if not sequence.isdigit() or not MAP.fullmatch(map_path):
+        return False
+    try:
+        return all(-1e7 <= float(value) <= 1e7 for value in position)
+    except ValueError:
+        return False
+
+
+def is_layout(packet: bytes) -> bool:
+    if not 0 < len(packet) <= MAX_LAYOUT_BYTES or not packet.endswith(b"\n"):
+        return False
+    header, *rows = packet[:-1].split(b"\n")
+    match = LAYOUT_HEADER.fullmatch(header)
+    if not match or int(match[2]) > 255:
+        return False
+    if match[1] == b"PGR2":
+        return not rows
+    if len(rows) != 8:
+        return False
+    try:
+        for row in rows:
+            values = [float(field) for field in row.split(b",")]
+            if len(values) != 6 or not all(
+                -limit <= value <= limit for value, limit in zip(values, (1e7, 1e7, 1e7, 360, 360, 360))
+            ):
+                return False
+    except ValueError:
+        return False
+    return True
+
+
+def read_packet(path: Path, maximum: int) -> bytes:
+    with path.open("rb") as stream:
+        return stream.read(maximum + 1)
+
+
+def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_ip: str) -> None:
+    outgoing_pose = directory / "out.pose"
+    outgoing_layout = directory / "out.pages"
+    incoming = {kind: directory / f"in.{kind}" for kind in ("pose", "pages")}
+    ready = directory / "peer.ready"
+    last_pose = None
+    last_layout = None
+    next_resend = 0.0
+    next_hello = 0.0
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as channel:
+        channel.bind((bind_ip, local_port))
+        channel.connect((peer_ip, peer_port))
+        channel.setblocking(False)
+        for path in incoming.values():
+            path.unlink(missing_ok=True)
+        ready.unlink(missing_ok=True)
+        print(f"Co-op UDP {bind_ip}:{local_port} <-> {peer_ip}:{peer_port}", flush=True)
+        peer_seen = False
+        peer_ready = False
+        while True:
+            try:
+                packet = read_packet(outgoing_pose, MAX_PACKET_BYTES)
+                if packet != last_pose and is_pose(packet):
+                    channel.send(packet)
+                    last_pose = packet
+            except (FileNotFoundError, PermissionError, BlockingIOError, ConnectionError):
+                pass
+
+            now = time.monotonic()
+            if now >= next_hello:
+                try:
+                    channel.send(HELLO_ACK if peer_seen else HELLO)
+                except (BlockingIOError, ConnectionError):
+                    pass
+                next_hello = now + LAYOUT_RESEND_SECONDS
+            try:
+                packet = read_packet(outgoing_layout, MAX_LAYOUT_BYTES)
+                if (packet != last_layout or now >= next_resend) and is_layout(packet):
+                    channel.send(packet)
+                    last_layout = packet
+                    next_resend = now + LAYOUT_RESEND_SECONDS
+            except (FileNotFoundError, PermissionError, BlockingIOError, ConnectionError):
+                pass
+
+            latest = {}
+            for _ in range(16):
+                try:
+                    packet = channel.recv(65535)
+                except (BlockingIOError, ConnectionError):
+                    break
+                if packet in (HELLO, HELLO_ACK):
+                    peer_seen = True
+                    if packet == HELLO_ACK and not peer_ready:
+                        ready.touch()
+                        peer_ready = True
+                        print(f"Co-op connection confirmed: {peer_ip}:{peer_port}.", flush=True)
+                elif is_pose(packet):
+                    latest["pose"] = packet
+                elif is_layout(packet):
+                    latest["pages"] = packet
+            for kind, packet in latest.items():
+                path = incoming[kind]
+                temp = path.with_suffix(f".{kind}.tmp")
+                try:
+                    temp.write_bytes(packet)
+                    temp.replace(path)
+                except PermissionError:
+                    # On Windows a reader can block replacement; later datagrams retry it.
+                    pass
+            time.sleep(POLL_SECONDS)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, help="the existing directory in SLENDER_COOP_DIR")
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--peer-port", type=int, required=True)
+    parser.add_argument("--bind", type=private_ipv4, default="127.0.0.1")
+    parser.add_argument("--peer", type=private_ipv4, default="127.0.0.1")
+    arguments = parser.parse_args()
+    if not arguments.directory.is_dir():
+        parser.error("directory must already exist")
+    if not all(1 <= port <= 65535 for port in (arguments.port, arguments.peer_port)):
+        parser.error("ports must be between 1 and 65535")
+    if (arguments.bind, arguments.port) == (arguments.peer, arguments.peer_port):
+        parser.error("local and peer endpoints must be different")
+    try:
+        relay(arguments.directory, arguments.port, arguments.peer_port, arguments.bind, arguments.peer)
+    except KeyboardInterrupt:
+        pass
+    except OSError as failure:
+        parser.exit(1, f"Co-op UDP could not start or was disconnected: {failure}\n")
+
+
+if __name__ == "__main__":
+    main()
