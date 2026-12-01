@@ -9,6 +9,8 @@ local PAGE_COUNT = 8
 local ALL_PAGES = (1 << PAGE_COUNT) - 1
 local CHECK_INTERVAL_MS = 250
 local CHAPTER_SETTLE_TICKS = 8
+local FINALE_TICKS = 48
+local PICKUP_REACH = 500
 local MAX_PACKET_BYTES = 1024
 
 local function readPacket(path)
@@ -186,9 +188,16 @@ function pages.start(directory, role, log, followSpawn)
         return publish(string.format("%s\t%s\t%s\t%d\n%s", kind, state.peer, state.round, state.collected, state.layout))
     end
 
-    local function queuePickup(entry)
+    local function queuePickup(entry, reason)
         if not entry or ((state.intents | state.collected) & entry.bit) ~= 0 then return end
         if not entry.actor:IsValid() or not entry.actor.bAvailableForPickup then return end
+        local player = ue.GetPlayer()
+        if not player or not player:IsValid() then return end
+        local a, b = player:K2_GetActorLocation(), entry.actor:K2_GetActorLocation()
+        local reach = math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2 + (a.Z - b.Z) ^ 2)
+        -- The engine also selects items that are nowhere near the player; only nearby pages count.
+        if reach > PICKUP_REACH then return end
+        log(string.format("Page pickup requested at %s (%s, %.0f cm away).", entry.key, reason, reach))
         disablePickup(entry.actor)
         state.intents = state.intents | entry.bit
     end
@@ -201,7 +210,7 @@ function pages.start(directory, role, log, followSpawn)
         if not canPick() then return end
         local actor, controller = context:get(), sender:get()
         if controller:IsValid() and controller:GetAddress() == state.controller then
-            queuePickup(state.byActor[actor:GetAddress()])
+            queuePickup(state.byActor[actor:GetAddress()], "selected")
         end
     end)
 
@@ -209,7 +218,7 @@ function pages.start(directory, role, log, followSpawn)
         if not canPick() then return end
         local component, interactable = context:get(), target:get()
         if interactable:IsValid() and component:GetAddress() == state.interaction then
-            queuePickup(state.byInteractable[interactable:GetAddress()])
+            queuePickup(state.byInteractable[interactable:GetAddress()], "interacted")
         end
     end)
 
@@ -226,7 +235,7 @@ function pages.start(directory, role, log, followSpawn)
         end
 
         local request, round, mask = parseRequest(packet)
-        if request and round == "0" and mask == 0 and request ~= state.peer then
+        if request and request ~= state.peer then
             state.peer, state.peerReady = request, false
         elseif request and request == state.peer and round == state.round then
             state.peerReady = true
@@ -240,13 +249,14 @@ function pages.start(directory, role, log, followSpawn)
     local function guestUpdate(packet, address)
         if not state.request then state.request = token() end
         local round, mask, rows, advance = parseResponse(packet, state.request)
-        if round and not state.round then
-            local layout = parseLayout(rows)
-            local original = findPages(address)
+        if round and round ~= state.round then
+            local layout, original = parseLayout(rows), findPages(address)
             if layout and original then
                 applyLayout(original, layout, log)
                 trackPages(state, original)
                 state.round = round
+                state.collected, state.applied, state.intents = mask, 0, 0
+                state.advance = nil
                 followSpawn(CHAPTER_MAP)
                 log("Applied host layout to all eight pages.")
             end
@@ -299,6 +309,20 @@ function pages.start(directory, role, log, followSpawn)
         local exchange = role == "host" and hostUpdate or guestUpdate
         if not exchange(packet, address) then return end
         applyCollected(state, controller:IsValid() and controller.PlayerState, state.inProgress)
+
+        if role == "host" and state.collected == ALL_PAGES and not state.travelRequested then
+            state.finale = (state.finale or 0) + 1
+            if state.finale == 1 then
+                log("All eight pages are collected; the chapter is ending.")
+            end
+            if state.finale >= FINALE_TICKS then
+                state.travelRequested = true
+                followSpawn(NEXT_CHAPTER)
+                log("Leaving The Eight Pages for Into the Abyss.")
+                ue.GetGameplayStatics():OpenLevel(world, FName(NEXT_CHAPTER), true, "")
+                return
+            end
+        end
 
         if role == "guest" and state.advance and not state.travelRequested then
             state.travelRequested = true

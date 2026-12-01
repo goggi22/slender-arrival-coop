@@ -105,5 +105,6 @@ if mailbox and mailbox ~= "" then
     if role == "host" or role == "guest" then
         local pairedRound = require("pages").start(mailbox, role, log, followSpawn)
         require("slender").start(mailbox, role, pairedRound, log)
+        require("restart").start(mailbox, log)
     end
 end
