@@ -1,0 +1,238 @@
+local ue = require("UEHelpers")
+local slender = {}
+
+local CHAPTER = "World /Game/Maps/Slender/Level02_TheEightPages.Level02_TheEightPages"
+local ENEMY_CLASS = "BP_SlenderMan_Forest_C"
+local ENEMY_PATH = "/Game/Blueprints/AI/Classes/Teleporter/BP_SlenderMan_Forest.BP_SlenderMan_Forest_C"
+local MESH_PATH = "/Game/Art/Characters/Slender/Slenderman/SK_Slender01.SK_Slender01"
+local INTERVAL = 125
+local CONNECTION_TIMEOUT = 12
+
+local function isValid(object)
+    return object and object:IsValid()
+end
+
+local function isInWorld(actor, address)
+    if not isValid(actor) then return false end
+    local world = actor:GetWorld()
+    return isValid(world) and world:GetAddress() == address
+end
+
+local function readSnapshot(path, round, lastSequence)
+    local file = io.open(path, "rb")
+    if not file then return end
+    local packet = file:read(257)
+    file:close()
+    if not packet or #packet > 256 or packet:sub(-1) ~= "\n" then return end
+
+    local fields = {}
+    for field in (packet:sub(1, -2) .. "\t"):gmatch("([^\t]*)\t") do
+        fields[#fields + 1] = field
+    end
+    if fields[1] ~= "SLD1" or fields[2] ~= round or not fields[3] or not fields[3]:match("^%d+$") or #fields[3] > 12 then return end
+    local sequence = tonumber(fields[3])
+    if sequence <= lastSequence then return end
+    local state = fields[4]
+    if state == "0" and #fields == 4 then return sequence end
+    if (state ~= "1" and state ~= "2") or #fields ~= 10 then return end
+
+    local values = {}
+    for i = 5, 10 do
+        local value = tonumber(fields[i])
+        local limit = i <= 7 and 1e7 or 360
+        if not value or not (math.abs(value) <= limit) then return end
+        values[#values + 1] = value
+    end
+    return sequence, {
+        location = { X = values[1], Y = values[2], Z = values[3] },
+        rotation = { Pitch = values[4], Yaw = values[5], Roll = values[6] },
+        hidden = state == "1",
+    }
+end
+
+local function sendSnapshot(path, round, sequence, enemy)
+    local file = io.open(path, "wb")
+    if not file then return end
+    local mesh = enemy and enemy.Mesh
+    if isValid(mesh) then
+        local hidden = enemy.bHidden or mesh.bHiddenInGame or not mesh:IsVisible()
+        local p, r = mesh:K2_GetComponentLocation(), mesh:K2_GetComponentRotation()
+        file:write(string.format("SLD1\t%s\t%d\t%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\n",
+            round, sequence, hidden and 1 or 2, p.X, p.Y, p.Z, r.Pitch, r.Yaw, r.Roll))
+    else
+        file:write(string.format("SLD1\t%s\t%d\t0\n", round, sequence))
+    end
+    file:close()
+end
+
+local function makeProxy(world, snapshot)
+    local class = StaticFindObject("/Script/Engine.SkeletalMeshActor")
+    local asset = StaticFindObject(MESH_PATH)
+    if not isValid(asset) then
+        LoadAsset(MESH_PATH)
+        asset = StaticFindObject(MESH_PATH)
+    end
+    assert(isValid(class) and isValid(asset), "stock Slender mesh could not be loaded")
+    local actor = world:SpawnActor(class, snapshot.location, snapshot.rotation)
+    assert(isValid(actor), "could not create the Slender model")
+    actor:SetActorEnableCollision(false)
+    actor:SetActorHiddenInGame(snapshot.hidden)
+    local mesh = actor.SkeletalMeshComponent
+    mesh:SetSkeletalMeshAsset(asset)
+    mesh:SetVisibility(not snapshot.hidden, true)
+    return actor
+end
+
+local function rememberEnemy(actor)
+    local controller = actor:GetController()
+    local brain = isValid(controller) and controller.BrainComponent or nil
+    return {
+        actor = actor,
+        hidden = actor.bHidden,
+        collision = actor:GetActorEnableCollision(),
+        ticking = actor:IsActorTickEnabled(),
+        attackCollision = actor.AttackSphere:GetCollisionEnabled(),
+        brain = brain,
+        running = isValid(brain) and brain:IsRunning(),
+    }
+end
+
+local function silenceEnemy(original)
+    local actor = original.actor
+    if isValid(original.brain) and original.brain:IsRunning() then
+        original.brain:StopLogic("Slender is controlled by the co-op host")
+    end
+    actor.CharacterMovement:StopMovementImmediately()
+    actor.AttackSphere:SetCollisionEnabled(0)
+    actor:SetActorEnableCollision(false)
+    actor:SetActorTickEnabled(false)
+    actor:SetActorHiddenInGame(true)
+end
+
+local function restoreEnemy(original)
+    local actor = original.actor
+    actor:SetActorHiddenInGame(original.hidden)
+    actor:SetActorTickEnabled(original.ticking)
+    actor:SetActorEnableCollision(original.collision)
+    actor.AttackSphere:SetCollisionEnabled(original.attackCollision)
+    if original.running and isValid(original.brain) then original.brain:RestartLogic() end
+end
+
+function slender.start(directory, role, pairedRound, log)
+    local outgoing = directory .. "/out.slender"
+    local incoming = directory .. "/in.slender"
+    local nativeEnemies = {}
+    local currentRound, address, proxy, hostEnemy
+    local sequence, lastSequence, silenceTicks = 0, 0, 0
+    local attached = false
+
+    local function clearProxy()
+        if isValid(proxy) then
+            proxy:SetActorHiddenInGame(true)
+            proxy:K2_DestroyActor()
+        end
+        proxy = nil
+    end
+
+    local function releaseGuest(worldAddress)
+        clearProxy()
+        for _, original in pairs(nativeEnemies) do
+            if isInWorld(original.actor, worldAddress) then restoreEnemy(original) end
+        end
+        nativeEnemies = {}
+        attached = false
+    end
+
+    local function mute(actor)
+        if not isInWorld(actor, address) then return end
+        local key = actor:GetAddress()
+        local original = nativeEnemies[key]
+        if not original or not isValid(original.actor) then
+            original = rememberEnemy(actor)
+            nativeEnemies[key] = original
+        end
+        silenceEnemy(original)
+    end
+
+    if role == "guest" then
+        RegisterHook("/Script/ProjectX.ProjectXAISpawner:OnAISpawned", function(_, spawned)
+            if not attached then return end
+            local actor = spawned:get()
+            if isValid(actor) and actor:IsA(ENEMY_PATH) then mute(actor) end
+        end)
+    end
+
+    local function pickEnemy()
+        local hiddenCandidate
+        for _, actor in ipairs(FindAllOf(ENEMY_CLASS) or {}) do
+            if isInWorld(actor, address) then
+                local mesh = actor.Mesh
+                if not actor.bHidden and isValid(mesh) and not mesh.bHiddenInGame then return actor end
+                hiddenCandidate = hiddenCandidate or actor
+            end
+        end
+        return hiddenCandidate
+    end
+
+    local function update()
+        local world = ue.GetWorld()
+        if not isValid(world) then return end
+        local worldAddress = world:GetAddress()
+        local round = world:GetFullName() == CHAPTER and pairedRound() or nil
+        if round ~= currentRound or worldAddress ~= address then
+            if role == "guest" then releaseGuest(worldAddress) else os.remove(outgoing) end
+            currentRound, address, hostEnemy = round, worldAddress, nil
+            lastSequence, silenceTicks = 0, 0
+        end
+        if not round then return end
+
+        if role == "host" then
+            if not isInWorld(hostEnemy, address) then
+                hostEnemy = pickEnemy()
+            else
+                local mesh = hostEnemy.Mesh
+                if hostEnemy.bHidden or not isValid(mesh) or mesh.bHiddenInGame then
+                    -- The level keeps a hidden placeholder at the origin; prefer any enemy that is on screen.
+                    hostEnemy = pickEnemy() or hostEnemy
+                end
+            end
+            sequence = sequence + 1
+            sendSnapshot(outgoing, round, sequence, hostEnemy)
+            return
+        end
+
+        local received, snapshot = readSnapshot(incoming, round, lastSequence)
+        if not received then
+            silenceTicks = silenceTicks + 1
+            if attached and silenceTicks >= CONNECTION_TIMEOUT then
+                releaseGuest(address)
+                log("Slender feed timed out; restored local AI.")
+            end
+            return
+        end
+
+        lastSequence, silenceTicks = received, 0
+        for _, actor in ipairs(FindAllOf(ENEMY_CLASS) or {}) do mute(actor) end
+        if not attached then
+            attached = true
+            log("Using the host's Slender positions in The Eight Pages.")
+        end
+        if not snapshot then clearProxy(); return end
+        if not isValid(proxy) then proxy = makeProxy(world, snapshot) end
+        proxy:K2_SetActorLocationAndRotation(snapshot.location, snapshot.rotation, false, {}, true)
+        proxy:SetActorHiddenInGame(snapshot.hidden)
+        proxy.SkeletalMeshComponent:SetVisibility(not snapshot.hidden, true)
+    end
+
+    local timer
+    timer = LoopInGameThreadWithDelay(INTERVAL, function()
+        local ok, failure = pcall(update)
+        if not ok then
+            CancelDelayedAction(timer)
+            if role == "guest" then releaseGuest(address) else os.remove(outgoing) end
+            log("Slender sync stopped: " .. tostring(failure))
+        end
+    end)
+end
+
+return slender

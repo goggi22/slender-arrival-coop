@@ -1,4 +1,5 @@
 local ue = require("UEHelpers")
+local avatar = require("avatar")
 local presence = {}
 local MAX_PACKET_BYTES = 256
 local UPDATE_MS = 100
@@ -34,11 +35,15 @@ function presence.start(directory, getPlayerAndWorld, spawnMarker, log)
     local sequence = 0
     local lastPacket
     local peerMarker, peerWorld
+    local peerAvatar, avatarFailed
+    local peerOutfit = os.getenv("SLENDER_COOP_ROLE") == "host" and "guest" or "host"
     local idleTicks = 0
     local openFailed = false
     local pendingSpawn
 
     local function clearPeer()
+        avatar.destroy(peerAvatar)
+        peerAvatar = nil
         if peerMarker and peerMarker:IsValid() then
             peerMarker:SetActorHiddenInGame(true)
             peerMarker:K2_DestroyActor()
@@ -130,6 +135,26 @@ function presence.start(directory, getPlayerAndWorld, spawnMarker, log)
         idleTicks = 0
         if peerMap ~= map then return end
 
+        if not avatarFailed then
+            local ok, failure = pcall(function()
+                local feet = { X = spot.X, Y = spot.Y, Z = spot.Z - pawn.CapsuleComponent:GetScaledCapsuleHalfHeight() }
+                local facing = { Pitch = 0, Yaw = peerYaw or 0, Roll = 0 }
+                if peerAvatar and peerAvatar.actor:IsValid() then
+                    avatar.update(peerAvatar, feet, facing)
+                else
+                    local model, reason = avatar.spawn(world, feet, facing, peerOutfit)
+                    if not model then error(reason) end
+                    peerAvatar = model
+                    log("Peer avatar spawned in " .. map .. ".")
+                end
+            end)
+            if not ok then
+                avatar.destroy(peerAvatar)
+                peerAvatar, avatarFailed = nil, true
+                log("Peer avatar unavailable: " .. tostring(failure))
+            end
+        end
+
         spot.Z = spot.Z + 110
         local yaw = math.deg(math.atan(position.Y - spot.Y, position.X - spot.X))
         local rotation = { Pitch = 0, Yaw = yaw, Roll = 0 }
@@ -137,7 +162,7 @@ function presence.start(directory, getPlayerAndWorld, spawnMarker, log)
             peerMarker:K2_SetActorLocationAndRotation(spot, rotation, false, {}, true)
         else
             local failure
-            peerMarker, failure = spawnMarker(world, spot, rotation, "COOP PEER")
+            peerMarker, failure = spawnMarker(world, spot, rotation, "COOP PEER", peerAvatar and 18 or 32)
             if not peerMarker then error(failure) end
             peerWorld = worldAddress
             log(string.format("Peer marker spawned in %s at (%.2f, %.2f, %.2f)", map, spot.X, spot.Y, spot.Z))

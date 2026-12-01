@@ -318,6 +318,9 @@ function pages.start(directory, role, log, followSpawn)
             log("Page sync stopped: " .. tostring(err))
         end
     end)
+    return function()
+        return state and state.peerReady and state.inProgress and not state.travelRequested and state.round or nil
+    end
 end
 
 return pages

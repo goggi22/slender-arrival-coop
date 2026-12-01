@@ -1,4 +1,4 @@
-"""Forward player poses and page state over loopback or a private IPv4 network."""
+"""Forward co-op player, page, and Slender state over a private IPv4 network."""
 
 import argparse
 import ipaddress
@@ -75,17 +75,44 @@ def is_layout(packet: bytes) -> bool:
     return True
 
 
+def is_slender(packet: bytes) -> bool:
+    if not 0 < len(packet) <= MAX_PACKET_BYTES or not packet.endswith(b"\n"):
+        return False
+    if b"\n" in packet[:-1] or b"\r" in packet:
+        return False
+    fields = packet[:-1].split(b"\t")
+    if len(fields) not in (4, 10):
+        return False
+    version, round_id, sequence, state, *transform = fields
+    if version != b"SLD1" or not (round_id.isdigit() and len(round_id) <= 24):
+        return False
+    if not (sequence.isdigit() and len(sequence) <= 12 and int(sequence) > 0):
+        return False
+    if state == b"0":
+        return not transform
+    if state not in (b"1", b"2") or len(transform) != 6:
+        return False
+    try:
+        return all(
+            -limit <= float(value) <= limit
+            for value, limit in zip(transform, (1e7, 1e7, 1e7, 360, 360, 360))
+        )
+    except ValueError:
+        return False
+
+
 def read_packet(path: Path, maximum: int) -> bytes:
     with path.open("rb") as stream:
         return stream.read(maximum + 1)
 
 
 def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_ip: str) -> None:
-    outgoing_pose = directory / "out.pose"
+    live_channels = {"pose": is_pose, "slender": is_slender}
+    outgoing_live = {kind: directory / f"out.{kind}" for kind in live_channels}
     outgoing_layout = directory / "out.pages"
-    incoming = {kind: directory / f"in.{kind}" for kind in ("pose", "pages")}
+    incoming = {kind: directory / f"in.{kind}" for kind in (*live_channels, "pages")}
     ready = directory / "peer.ready"
-    last_pose = None
+    last_live = {}
     last_layout = None
     next_resend = 0.0
     next_hello = 0.0
@@ -100,13 +127,14 @@ def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_i
         peer_seen = False
         peer_ready = False
         while True:
-            try:
-                packet = read_packet(outgoing_pose, MAX_PACKET_BYTES)
-                if packet != last_pose and is_pose(packet):
-                    channel.send(packet)
-                    last_pose = packet
-            except (FileNotFoundError, PermissionError, BlockingIOError, ConnectionError):
-                pass
+            for kind, validator in live_channels.items():
+                try:
+                    packet = read_packet(outgoing_live[kind], MAX_PACKET_BYTES)
+                    if packet != last_live.get(kind) and validator(packet):
+                        channel.send(packet)
+                        last_live[kind] = packet
+                except (FileNotFoundError, PermissionError, BlockingIOError, ConnectionError):
+                    pass
 
             now = time.monotonic()
             if now >= next_hello:
@@ -140,6 +168,8 @@ def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_i
                     latest["pose"] = packet
                 elif is_layout(packet):
                     latest["pages"] = packet
+                elif is_slender(packet):
+                    latest["slender"] = packet
             for kind, packet in latest.items():
                 path = incoming[kind]
                 temp = path.with_suffix(f".{kind}.tmp")

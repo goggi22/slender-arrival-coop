@@ -29,7 +29,7 @@ local function inspectPlayer(pawn, world)
     ))
 end
 
-local function spawnMarker(world, spot, rotation, label)
+local function spawnMarker(world, spot, rotation, label, size)
     local markerClass = StaticFindObject("/Script/Engine.TextRenderActor")
     if not markerClass or not markerClass:IsValid() then
         return nil, "TextRenderActor is unavailable in this build."
@@ -51,7 +51,7 @@ local function spawnMarker(world, spot, rotation, label)
     text:SetMobility(2) -- EComponentMobility::Movable
     text:K2_SetText(FText(label))
     text:SetTextRenderColor({ R = 50, G = 255, B = 135, A = 255 })
-    text:SetWorldSize(32)
+    text:SetWorldSize(size)
     text:SetHorizontalAlignment(1) -- EHTA_Center
     return marker
 end
@@ -71,7 +71,7 @@ local function showTestMarker(pawn, world)
         Y = origin.Y + distance * math.cos(pitch) * math.sin(yaw),
         Z = origin.Z + pawn.BaseEyeHeight + distance * math.sin(pitch),
     }
-    local marker, failure = spawnMarker(world, spot, { Pitch = -view.Pitch, Yaw = view.Yaw + 180, Roll = 0 }, "COOP")
+    local marker, failure = spawnMarker(world, spot, { Pitch = -view.Pitch, Yaw = view.Yaw + 180, Roll = 0 }, "COOP", 32)
     if not marker then
         log(failure)
         return
@@ -103,6 +103,7 @@ if mailbox and mailbox ~= "" then
     local followSpawn = require("presence").start(mailbox, getPlayerAndWorld, spawnMarker, log)
     local role = os.getenv("SLENDER_COOP_ROLE")
     if role == "host" or role == "guest" then
-        require("pages").start(mailbox, role, log, followSpawn)
+        local pairedRound = require("pages").start(mailbox, role, log, followSpawn)
+        require("slender").start(mailbox, role, pairedRound, log)
     end
 end
