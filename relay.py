@@ -101,13 +101,33 @@ def is_slender(packet: bytes) -> bool:
         return False
 
 
+def is_caught(packet: bytes) -> bool:
+    if not 0 < len(packet) <= MAX_PACKET_BYTES or not packet.endswith(b"\n"):
+        return False
+    if b"\n" in packet[:-1] or b"\r" in packet:
+        return False
+    fields = packet[:-1].split(b"\t")
+    if len(fields) != 4:
+        return False
+    version, round_id, sequence, state = fields
+    return (
+        version == b"SLK1"
+        and round_id.isdigit()
+        and 0 < len(round_id) <= 24
+        and sequence.isdigit()
+        and 0 < len(sequence) <= 12
+        and int(sequence) > 0
+        and state == b"1"
+    )
+
+
 def read_packet(path: Path, maximum: int) -> bytes:
     with path.open("rb") as stream:
         return stream.read(maximum + 1)
 
 
 def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_ip: str) -> None:
-    live_channels = {"pose": is_pose, "slender": is_slender}
+    live_channels = {"pose": is_pose, "slender": is_slender, "caught": is_caught}
     outgoing_live = {kind: directory / f"out.{kind}" for kind in live_channels}
     outgoing_layout = directory / "out.pages"
     incoming = {kind: directory / f"in.{kind}" for kind in (*live_channels, "pages")}
@@ -170,6 +190,8 @@ def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_i
                     latest["pages"] = packet
                 elif is_slender(packet):
                     latest["slender"] = packet
+                elif is_caught(packet):
+                    latest["caught"] = packet
             for kind, packet in latest.items():
                 path = incoming[kind]
                 temp = path.with_suffix(f".{kind}.tmp")

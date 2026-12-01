@@ -65,6 +65,30 @@ local function sendSnapshot(path, round, sequence, enemy)
     file:close()
 end
 
+local function readCaught(path, round, lastSequence)
+    local file = io.open(path, "rb")
+    if not file then return end
+    local packet = file:read(257)
+    file:close()
+    if not packet or #packet > 256 or packet:sub(-1) ~= "\n" then return end
+    local fields = {}
+    for field in (packet:sub(1, -2) .. "\t"):gmatch("([^\t]*)\t") do
+        fields[#fields + 1] = field
+    end
+    if fields[1] ~= "SLK1" or fields[2] ~= round or fields[4] ~= "1" or not fields[3]
+        or not fields[3]:match("^%d+$") or #fields[3] > 12 then return end
+    local sequence = tonumber(fields[3])
+    if sequence <= lastSequence then return end
+    return sequence
+end
+
+local function sendCaught(path, round, sequence)
+    local file = io.open(path, "wb")
+    if not file then return end
+    file:write(string.format("SLK1\t%s\t%d\t1\n", round, sequence))
+    file:close()
+end
+
 local function makeProxy(world, snapshot)
     local class = StaticFindObject("/Script/Engine.SkeletalMeshActor")
     local asset = StaticFindObject(MESH_PATH)
@@ -121,9 +145,13 @@ end
 function slender.start(directory, role, pairedRound, log)
     local outgoing = directory .. "/out.slender"
     local incoming = directory .. "/in.slender"
+    local outgoingCaught = directory .. "/out.caught"
+    local incomingCaught = directory .. "/in.caught"
     local nativeEnemies = {}
     local currentRound, address, proxy, hostEnemy
     local sequence, lastSequence, silenceTicks = 0, 0, 0
+    local caughtSequence, lastCaughtSequence, caughtApplied = 0, 0, false
+    local caughtPending = false
     local attached = false
 
     local function clearProxy()
@@ -180,9 +208,16 @@ function slender.start(directory, role, pairedRound, log)
         local worldAddress = world:GetAddress()
         local round = world:GetFullName() == CHAPTER and pairedRound() or nil
         if round ~= currentRound or worldAddress ~= address then
-            if role == "guest" then releaseGuest(worldAddress) else os.remove(outgoing) end
+            if role == "guest" then
+                releaseGuest(worldAddress)
+            else
+                os.remove(outgoing)
+                os.remove(outgoingCaught)
+            end
             currentRound, address, hostEnemy = round, worldAddress, nil
             lastSequence, silenceTicks = 0, 0
+            caughtSequence, lastCaughtSequence, caughtApplied = 0, 0, false
+            caughtPending = false
         end
         if not round then return end
 
@@ -198,7 +233,43 @@ function slender.start(directory, role, pairedRound, log)
             end
             sequence = sequence + 1
             sendSnapshot(outgoing, round, sequence, hostEnemy)
+            if not caughtPending then
+                local victim = ue.GetPlayer()
+                if isValid(victim) and victim:IsCaught() then
+                    caughtPending = true
+                    log("You were caught; the guest will see the same game over.")
+                end
+            end
+            if caughtPending then
+                caughtSequence = caughtSequence + 1
+                sendCaught(outgoingCaught, round, caughtSequence)
+            end
             return
+        end
+
+        local caughtAt = readCaught(incomingCaught, round, lastCaughtSequence)
+        if caughtAt then
+            lastCaughtSequence = caughtAt
+            if not caughtApplied then
+                caughtApplied = true
+                local victim = ue.GetPlayer()
+                if isValid(victim) then
+                    local catcher
+                    if isValid(proxy) then
+                        catcher = proxy
+                    else
+                        for _, original in pairs(nativeEnemies) do
+                            if isValid(original.actor) then catcher = original.actor; break end
+                        end
+                    end
+                    local mirrored, failure = pcall(function() victim:SetCaught(catcher) end)
+                    if not mirrored then
+                        mirrored, failure = pcall(function() victim:CustomGameOver() end)
+                    end
+                    log(mirrored and "Host was caught; showing the same game over here."
+                        or ("Could not mirror the catch: " .. tostring(failure)))
+                end
+            end
         end
 
         local received, snapshot = readSnapshot(incoming, round, lastSequence)
@@ -229,7 +300,12 @@ function slender.start(directory, role, pairedRound, log)
         local ok, failure = pcall(update)
         if not ok then
             CancelDelayedAction(timer)
-            if role == "guest" then releaseGuest(address) else os.remove(outgoing) end
+            if role == "guest" then
+                releaseGuest(address)
+            else
+                os.remove(outgoing)
+                os.remove(outgoingCaught)
+            end
             log("Slender sync stopped: " .. tostring(failure))
         end
     end)
