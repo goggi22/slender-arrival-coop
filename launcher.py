@@ -6,20 +6,14 @@ from pathlib import Path
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
 
 from launcher_core import (
     CHAPTERS, DATA_DIR, SETTINGS_PATH, Session, SessionOptions, Settings,
     load_settings, local_addresses, save_settings, validate_game,
 )
 from lobby import DEFAULT_PORT, Invitation
-
-
-BG = "#14171c"
-PANEL = "#1d222a"
-TEXT = "#e9edf2"
-MUTED = "#a8b4c4"
-ACCENT = "#8ee5bc"
+from launcher_view import build_launcher
 
 
 class Launcher:
@@ -42,122 +36,22 @@ class Launcher:
         self.invitation = tk.StringVar()
         self.status = tk.StringVar(value="Выберите игру и создайте комнату или подключитесь к другу.")
         self.network = tk.StringVar(value="Связь: не установлена")
+        self.connection_label = tk.StringVar(value="НЕ ПОДКЛЮЧЕНО")
+        self.game_state = tk.StringVar(value="ВЫБЕРИТЕ ИГРУ")
         self._build()
+        self.game.trace_add("write", self._game_changed)
+        self._game_changed()
         self._mode_changed()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(75, self._drain)
         self.refresh_addresses()
 
     def _build(self) -> None:
-        self.root.title("Slender: The Arrival — Co-op Launcher")
-        self.root.geometry("820x790")
-        self.root.minsize(760, 750)
-        self.root.configure(bg=BG)
-        style = ttk.Style(self.root)
-        style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10), background=BG, foreground=TEXT)
-        style.configure("TFrame", background=BG)
-        style.configure("TLabel", background=BG)
-        style.configure("Muted.TLabel", foreground=MUTED)
-        style.configure("Title.TLabel", font=("Segoe UI", 23, "bold"))
-        style.configure("Section.TLabel", font=("Segoe UI", 11, "bold"))
-        style.configure("TButton", padding=(12, 7), background=PANEL, foreground=TEXT)
-        style.map("TButton", background=[("active", "#344154"), ("disabled", PANEL)], foreground=[("disabled", "#748193")])
-        style.configure("Accent.TButton", background=ACCENT, foreground="#10231c", font=("Segoe UI", 11, "bold"))
-        style.map("Accent.TButton", background=[("active", "#b0f5d3"), ("disabled", "#35443e")], foreground=[("disabled", "#8a9c93")])
-        style.configure("TEntry", fieldbackground=PANEL, foreground=TEXT, insertcolor=TEXT, padding=6)
-        style.map("TEntry", fieldbackground=[("readonly", PANEL), ("disabled", "#20252c")], foreground=[("readonly", TEXT)])
-        style.configure("TCombobox", fieldbackground=PANEL, background=PANEL, foreground=TEXT, padding=5, arrowsize=16)
-        style.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)])
-        style.configure("TRadiobutton", background=BG, foreground=TEXT, padding=(0, 7))
-        style.map("TRadiobutton", background=[("active", BG)])
-        style.configure("TCheckbutton", background=BG, foreground=TEXT)
-        style.map("TCheckbutton", background=[("active", BG)])
-        frame = ttk.Frame(self.root, padding=(28, 20))
-        frame.pack(fill="both", expand=True)
-        frame.columnconfigure(0, weight=1)
-        ttk.Label(frame, text="SLENDER / CO-OP", style="Title.TLabel").grid(row=0, sticky="w")
-        ttk.Label(frame, text="THE ARRIVAL  ·  2 ИГРОКА  ·  UE4SS", style="Muted.TLabel").grid(row=1, sticky="w", pady=(0, 16))
-        ttk.Label(frame, text="1. Игра", style="Section.TLabel").grid(row=2, sticky="w")
-        game_row = ttk.Frame(frame)
-        game_row.grid(row=3, sticky="ew", pady=(6, 3))
-        game_row.columnconfigure(0, weight=1)
-        self.game_entry = ttk.Entry(game_row, textvariable=self.game)
-        self.game_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        self.browse_button = ttk.Button(game_row, text="Выбрать…", command=self.browse)
-        self.browse_button.grid(row=0, column=1)
-        self.check_button = ttk.Button(game_row, text="Проверить", command=self.check_game)
-        self.check_button.grid(row=0, column=2, padx=(8, 0))
-        ttk.Label(frame, text="Папка с SlenderTheArrival.exe. UE4SS 4.0.0 должен быть установлен.", style="Muted.TLabel").grid(row=4, sticky="w")
-        ttk.Label(frame, text="2. Сетевая игра", style="Section.TLabel").grid(row=5, sticky="w", pady=(16, 0))
-        roles = ttk.Frame(frame)
-        roles.grid(row=6, sticky="ew")
-        self.host_radio = ttk.Radiobutton(roles, text="Создать комнату (хост)", variable=self.role, value="host", command=self._mode_changed)
-        self.host_radio.pack(side="left", padx=(0, 30))
-        self.guest_radio = ttk.Radiobutton(roles, text="Подключиться к другу", variable=self.role, value="guest", command=self._mode_changed)
-        self.guest_radio.pack(side="left")
-        self.host_panel = ttk.Frame(frame)
-        self.host_panel.grid(row=7, sticky="ew", pady=(0, 8))
-        self.host_panel.columnconfigure(0, weight=1)
-        ttk.Label(self.host_panel, text="Мой IPv4 / интерфейс", style="Muted.TLabel").grid(row=0, sticky="w")
-        self.bind_box = ttk.Combobox(self.host_panel, textvariable=self.bind)
-        self.bind_box.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(4, 6))
-        self.refresh_button = ttk.Button(self.host_panel, text="Обновить", command=self.refresh_addresses)
-        self.refresh_button.grid(row=1, column=1, pady=(4, 6))
-        ttk.Label(self.host_panel, text="Код для второго игрока появится после создания комнаты.", style="Muted.TLabel").grid(row=2, columnspan=2, sticky="w")
-        invite_row = ttk.Frame(self.host_panel)
-        invite_row.grid(row=3, columnspan=2, sticky="ew", pady=(5, 0))
-        invite_row.columnconfigure(0, weight=1)
-        self.invite_entry = ttk.Entry(invite_row, textvariable=self.invitation, state="readonly", font=("Consolas", 10))
-        self.invite_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        self.copy_button = ttk.Button(invite_row, text="Копировать код", command=self.copy_code, state="disabled")
-        self.copy_button.grid(row=0, column=1)
-        self.guest_panel = ttk.Frame(frame)
-        self.guest_panel.grid(row=7, sticky="ew", pady=(0, 8))
-        self.guest_panel.columnconfigure(0, weight=1)
-        ttk.Label(self.guest_panel, text="Код приглашения от хоста", style="Muted.TLabel").grid(row=0, sticky="w")
-        self.code_entry = ttk.Entry(self.guest_panel, textvariable=self.code, font=("Consolas", 10))
-        self.code_entry.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(4, 6))
-        self.paste_button = ttk.Button(self.guest_panel, text="Вставить", command=self.paste_code)
-        self.paste_button.grid(row=1, column=1, pady=(4, 6))
-        ttk.Label(self.guest_panel, text="Мой интерфейс (обычно определяется автоматически)", style="Muted.TLabel").grid(row=2, columnspan=2, sticky="w")
-        self.guest_bind_box = ttk.Combobox(self.guest_panel, textvariable=self.guest_bind)
-        self.guest_bind_box.grid(row=3, columnspan=2, sticky="ew", pady=(5, 0))
-        info = "На обоих ПК подключитесь к одной сети ZeroTier или LAN. Код приглашения работает внутри этой сети."
-        ttk.Label(frame, text=info, wraplength=740, style="Muted.TLabel").grid(row=8, sticky="w", pady=(2, 12))
-        options = ttk.Frame(frame)
-        options.grid(row=9, sticky="ew", pady=(0, 14))
-        ttk.Label(options, text="Глава:").pack(side="left", padx=(0, 8))
-        self.chapter_box = ttk.Combobox(options, textvariable=self.chapter, values=list(CHAPTERS.values()), state="readonly", width=20)
-        self.chapter_box.pack(side="left")
-        ttk.Label(options, text="UDP хоста:").pack(side="left", padx=(16, 7))
-        self.port_entry = ttk.Entry(options, textvariable=self.port, width=7)
-        self.port_entry.pack(side="left")
-        self.window_check = ttk.Checkbutton(options, text="В окне", variable=self.windowed)
-        self.window_check.pack(side="left", padx=(16, 0))
-        ttk.Label(frame, text="Главу выбирает хост; у гостя она определяется из кода приглашения.", style="Muted.TLabel").grid(row=10, sticky="w", pady=(0, 14))
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=11, sticky="ew")
-        buttons.columnconfigure(0, weight=1)
-        self.start_button = ttk.Button(buttons, text="Создать комнату", command=self.start, style="Accent.TButton")
-        self.start_button.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        self.stop_button = ttk.Button(buttons, text="Остановить", command=self.stop, state="disabled")
-        self.stop_button.grid(row=0, column=1)
-        ttk.Label(frame, textvariable=self.status, wraplength=740, style="Section.TLabel").grid(row=12, sticky="w", pady=(16, 3))
-        ttk.Label(frame, textvariable=self.network, style="Muted.TLabel").grid(row=13, sticky="w", pady=(0, 8))
-        self.log = tk.Text(frame, height=5, bg=PANEL, fg=MUTED, relief="flat", font=("Consolas", 9), wrap="word", state="disabled", padx=10, pady=8)
-        self.log.grid(row=14, sticky="nsew")
-        frame.rowconfigure(14, weight=1)
-        footer = ttk.Frame(frame)
-        footer.grid(row=15, sticky="ew", pady=(10, 0))
-        ttk.Button(footer, text="Открыть логи", command=self.open_logs).pack(side="left")
-        ttk.Button(footer, text="Как подключиться", command=self.help).pack(side="left", padx=(8, 0))
-        ttk.Label(footer, text="Настройки сохраняются автоматически", style="Muted.TLabel").pack(side="right")
-        self.inputs = [
-            self.game_entry, self.browse_button, self.check_button, self.host_radio,
-            self.guest_radio, self.bind_box, self.refresh_button, self.code_entry,
-            self.paste_button, self.guest_bind_box, self.port_entry, self.window_check,
-        ]
+        build_launcher(self)
+
+    def _connection_state(self, text: str, style: str = "Neutral") -> None:
+        self.connection_label.set(text)
+        self.connection_badge.configure(style=f"{style}.Badge.TLabel")
 
     def _mode_changed(self) -> None:
         host = self.role.get() == "host"
@@ -178,11 +72,29 @@ class Launcher:
 
     def check_game(self) -> None:
         try:
-            game = validate_game(self.game.get())
-            self.game.set(str(game))
+            self._validated_game()
             self.status.set("Игра и UE4SS найдены. Можно запускать кооператив.")
         except (OSError, ValueError) as error:
+            self.status.set("Игра не готова к запуску. Проверьте путь и установку UE4SS.")
             messagebox.showerror("Проверка игры", str(error), parent=self.root)
+
+    def _game_changed(self, *_args) -> None:
+        if self.status.get() == "Игра и UE4SS найдены. Можно запускать кооператив.":
+            self.status.set("Путь игры изменён. Проверьте игру перед запуском.")
+        self.game_state.set("НУЖНА ПРОВЕРКА" if self.game.get().strip() else "ВЫБЕРИТЕ ИГРУ")
+        self.game_badge.configure(style="Neutral.Badge.TLabel")
+
+    def _validated_game(self) -> Path:
+        try:
+            game = validate_game(self.game.get())
+        except (OSError, ValueError):
+            self.game_state.set("НУЖНА ПРОВЕРКА")
+            self.game_badge.configure(style="Error.Badge.TLabel")
+            raise
+        self.game.set(str(game))
+        self.game_state.set("ГОТОВО К ЗАПУСКУ")
+        self.game_badge.configure(style="Success.Badge.TLabel")
+        return game
 
     def refresh_addresses(self) -> None:
         self.refresh_button.configure(state="disabled")
@@ -204,7 +116,7 @@ class Launcher:
         if self.session:
             return
         try:
-            game = validate_game(self.game.get())
+            game = self._validated_game()
             role = self.role.get()
             try:
                 port = int(self.port.get())
@@ -231,6 +143,8 @@ class Launcher:
             return
         self.invitation.set("")
         self.network.set("Связь: ожидание")
+        self.status.set("Подготовка комнаты…" if role == "host" else "Подключение к хосту…")
+        self._connection_state("СОЗДАНИЕ КОМНАТЫ" if role == "host" else "ПОДКЛЮЧЕНИЕ", "Waiting")
         self.session_path = None
         self.session = Session(options, lambda kind, value: self.events.put((kind, value)))
         self._set_busy(True)
@@ -249,6 +163,7 @@ class Launcher:
     def stop(self) -> None:
         if self.session:
             self.status.set("Завершение сессии…")
+            self._connection_state("ЗАВЕРШЕНИЕ", "Waiting")
             self.stop_button.configure(state="disabled")
             self.session.cancel()
 
@@ -323,10 +238,13 @@ class Launcher:
             if self.session and not self.session.stop.is_set():
                 self.invitation.set(value)
                 self.copy_button.configure(state="normal")
+                self._connection_state("ОЖИДАНИЕ НАПАРНИКА", "Waiting")
         elif kind == "network":
             if self.session and self.session.stop.is_set():
                 return
             connected = value == "connected"
+            self._connection_state("НАПАРНИК НА СВЯЗИ" if connected else "СВЯЗЬ ПОТЕРЯНА",
+                                   "Success" if connected else "Error")
             self.network.set("Связь: установлена" if connected else "Связь потеряна — ожидание напарника")
             self._append_log(self.network.get())
             if not connected:
@@ -334,6 +252,7 @@ class Launcher:
             elif self.session and self.session_path:
                 self.status.set("Связь с напарником установлена.")
         elif kind == "error":
+            self._connection_state("ОШИБКА СЕССИИ", "Error")
             self.status.set("Сессия завершена с ошибкой. Подробности в журнале.")
             self._append_log(str(value))
             if not self.closing:
@@ -342,6 +261,8 @@ class Launcher:
             self.session = None
             self.invitation.set("")
             self.network.set("Связь: не установлена")
+            self._connection_state("ОШИБКА СЕССИИ" if value else "НЕ ПОДКЛЮЧЕНО",
+                                   "Error" if value else "Neutral")
             self._set_busy(False)
             if not value:
                 self.status.set("Сессия завершена. Можно создать новую комнату или подключиться.")
