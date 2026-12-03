@@ -4,8 +4,10 @@ import argparse
 import ipaddress
 import re
 import socket
+import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 
 MAX_PACKET_BYTES = 256
@@ -144,7 +146,12 @@ def read_packet(path: Path, maximum: int) -> bytes:
         return stream.read(maximum + 1)
 
 
-def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_ip: str) -> None:
+def relay(
+    directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_ip: str,
+    *, channel: socket.socket | None = None, stop: threading.Event | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> None:
+    stop = stop if stop is not None else threading.Event()
     live_channels = {"pose": is_pose, "slender": is_slender, "caught": is_caught, "restart": is_restart}
     outgoing_live = {kind: directory / f"out.{kind}" for kind in live_channels}
     outgoing_layout = directory / "out.pages"
@@ -154,9 +161,11 @@ def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_i
     last_layout = None
     next_resend = 0.0
     next_hello = 0.0
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as channel:
-        channel.bind((bind_ip, local_port))
-        channel.connect((peer_ip, peer_port))
+    supplied = channel is not None
+    with channel if supplied else socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as channel:
+        if not supplied:
+            channel.bind((bind_ip, local_port))
+            channel.connect((peer_ip, peer_port))
         channel.setblocking(False)
         for path in incoming.values():
             path.unlink(missing_ok=True)
@@ -164,7 +173,8 @@ def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_i
         print(f"Co-op UDP {bind_ip}:{local_port} <-> {peer_ip}:{peer_port}", flush=True)
         peer_seen = False
         peer_ready = False
-        while True:
+        last_peer = time.monotonic()
+        while not stop.is_set():
             for kind, validator in live_channels.items():
                 try:
                     packet = read_packet(outgoing_live[kind], MAX_PACKET_BYTES)
@@ -197,10 +207,14 @@ def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_i
                 except (BlockingIOError, ConnectionError):
                     break
                 if packet in (HELLO, HELLO_ACK):
+                    last_peer = now
                     peer_seen = True
                     if packet == HELLO_ACK and not peer_ready:
                         ready.touch()
                         peer_ready = True
+                        last_live.clear()
+                        if on_status:
+                            on_status("connected")
                         print(f"Co-op connection confirmed: {peer_ip}:{peer_port}.", flush=True)
                 elif is_pose(packet):
                     latest["pose"] = packet
@@ -221,7 +235,14 @@ def relay(directory: Path, local_port: int, peer_port: int, bind_ip: str, peer_i
                 except PermissionError:
                     # On Windows a reader can block replacement; later datagrams retry it.
                     pass
-            time.sleep(POLL_SECONDS)
+            if peer_seen and now - last_peer >= 4.0:
+                peer_seen = False
+                peer_ready = False
+                ready.unlink(missing_ok=True)
+                last_live.clear()
+                if on_status:
+                    on_status("disconnected")
+            stop.wait(POLL_SECONDS)
 
 
 def main() -> None:

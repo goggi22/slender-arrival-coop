@@ -40,6 +40,8 @@ def test_loader(game: Path) -> Path:
     for needed in (game / "SlenderTheArrival.exe", loader / "UE4SS.dll", loader.parent / "dwmapi.dll"):
         if not needed.is_file():
             raise FileNotFoundError(f"Missing {needed}; use the test copy with UE4SS installed.")
+    if not (loader / "Mods/shared/UEHelpers").is_dir():
+        raise FileNotFoundError(f"Missing {loader / 'Mods/shared/UEHelpers'}; install the complete UE4SS archive.")
     return loader
 
 
@@ -68,7 +70,10 @@ def start_relay(session: ExitStack, player: Path, local: tuple[str, int], peer: 
     return relay
 
 
-def start_game(game: Path, player: Path, role: str, chapter: str | None, graphics: list[str], *, bot: bool = False) -> subprocess.Popen:
+def start_game(
+    game: Path, player: Path, role: str, chapter: str | None, graphics: list[str],
+    *, bot: bool = False, profile: Path | None = None, output=None,
+) -> subprocess.Popen:
     environment = dict(
         os.environ,
         SLENDER_COOP_DIR=str(player / "mailbox"),
@@ -77,9 +82,9 @@ def start_game(game: Path, player: Path, role: str, chapter: str | None, graphic
         SLENDER_COOP_DEMO_CHAPTER=chapter or "",
     )
     return subprocess.Popen([
-        str(game / "SlenderTheArrival.exe"), f"-UserDir={player / 'profile'}",
+        str(game / "SlenderTheArrival.exe"), f"-UserDir={profile or player / 'profile'}",
         "--ue4ss-path", str(player / "ue4ss/UE4SS.dll"), *graphics,
-    ], cwd=game, env=environment)
+    ], cwd=game, env=environment, stdout=output, stderr=subprocess.STDOUT if output else None)
 
 
 def launch_local(game: Path, with_bot: bool = False, *, eight_pages: bool = False) -> None:
