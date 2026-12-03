@@ -14,6 +14,8 @@ MAX_PACKET_BYTES = 256
 MAX_LAYOUT_BYTES = 1024
 POLL_SECONDS = 0.025
 LAYOUT_RESEND_SECONDS = 0.5
+EVENT_RESEND_SECONDS = 0.5
+EVENT_CHANNELS = frozenset(("caught", "restart"))
 HELLO = b"SACH0\n"
 HELLO_ACK = b"SACH1\n"
 MAP = re.compile(rb"/Game/Maps/Slender/[A-Za-z0-9_]+")
@@ -35,11 +37,15 @@ def is_pose(packet: bytes) -> bool:
     if not 0 < len(packet) <= MAX_PACKET_BYTES or not packet.endswith(b"\n"):
         return False
     fields = packet[:-1].split(b"\t")
-    if len(fields) == 8 and fields[0] == b"SAC2":
-        yaw, active = fields[6:]
+    if len(fields) in (8, 10) and fields[0] == b"SAC2":
+        yaw, active = fields[6:8]
         try:
             if not -360 <= float(yaw) <= 360 or active not in (b"0", b"1"):
                 return False
+            if len(fields) == 10:
+                capsule_half_height, crouched = fields[8:]
+                if not 1 <= float(capsule_half_height) <= 1000 or crouched not in (b"0", b"1"):
+                    return False
         except ValueError:
             return False
         fields = fields[:6]
@@ -158,6 +164,8 @@ def relay(
     incoming = {kind: directory / f"in.{kind}" for kind in (*live_channels, "pages")}
     ready = directory / "peer.ready"
     last_live = {}
+    next_event_send = {}
+    pending_incoming = {}
     last_layout = None
     next_resend = 0.0
     next_hello = 0.0
@@ -175,16 +183,19 @@ def relay(
         peer_ready = False
         last_peer = time.monotonic()
         while not stop.is_set():
+            now = time.monotonic()
             for kind, validator in live_channels.items():
                 try:
                     packet = read_packet(outgoing_live[kind], MAX_PACKET_BYTES)
-                    if packet != last_live.get(kind) and validator(packet):
+                    retry_event = kind in EVENT_CHANNELS and now >= next_event_send.get(kind, 0.0)
+                    if (packet != last_live.get(kind) or retry_event) and validator(packet):
                         channel.send(packet)
                         last_live[kind] = packet
+                        if kind in EVENT_CHANNELS:
+                            next_event_send[kind] = now + EVENT_RESEND_SECONDS
                 except (FileNotFoundError, PermissionError, BlockingIOError, ConnectionError):
                     pass
 
-            now = time.monotonic()
             if now >= next_hello:
                 try:
                     channel.send(HELLO_ACK if peer_seen else HELLO)
@@ -200,7 +211,6 @@ def relay(
             except (FileNotFoundError, PermissionError, BlockingIOError, ConnectionError):
                 pass
 
-            latest = {}
             for _ in range(16):
                 try:
                     packet = channel.recv(65535)
@@ -217,23 +227,24 @@ def relay(
                             on_status("connected")
                         print(f"Co-op connection confirmed: {peer_ip}:{peer_port}.", flush=True)
                 elif is_pose(packet):
-                    latest["pose"] = packet
+                    pending_incoming["pose"] = packet
                 elif is_layout(packet):
-                    latest["pages"] = packet
+                    pending_incoming["pages"] = packet
                 elif is_slender(packet):
-                    latest["slender"] = packet
+                    pending_incoming["slender"] = packet
                 elif is_caught(packet):
-                    latest["caught"] = packet
+                    pending_incoming["caught"] = packet
                 elif is_restart(packet):
-                    latest["restart"] = packet
-            for kind, packet in latest.items():
+                    pending_incoming["restart"] = packet
+            for kind, packet in tuple(pending_incoming.items()):
                 path = incoming[kind]
                 temp = path.with_suffix(f".{kind}.tmp")
                 try:
                     temp.write_bytes(packet)
                     temp.replace(path)
+                    del pending_incoming[kind]
                 except PermissionError:
-                    # On Windows a reader can block replacement; later datagrams retry it.
+                    # Keep one pending packet per channel until Windows releases the mailbox.
                     pass
             if peer_seen and now - last_peer >= 4.0:
                 peer_seen = False

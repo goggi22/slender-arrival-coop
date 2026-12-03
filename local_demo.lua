@@ -5,8 +5,13 @@ local chapter = eightPages and "/Game/Maps/Slender/Level02_TheEightPages" or "/G
 local isBot = os.getenv("SLENDER_COOP_DEMO_BOT") == "1"
 local requestedLevel = false
 local chapterTicks = 0
-local start, forwardX, forwardY
-local side = -1
+local start, forwardX, forwardY, lastMoveAt, waypointSince
+local waypoint = 1
+local WALK_ROUTE = { { 300, -150 }, { 300, 150 }, { 100, 150 }, { 100, -150 } }
+-- Movement input is consumed every engine frame, including uncapped headless frames.
+local BOT_UPDATE_MS = 0
+local WALK_SPEED = 160
+local nextWalkLog = 0
 local startedMatch = false
 local botPage
 
@@ -35,7 +40,7 @@ local function pickDemoPage(controller)
 end
 
 local timer
-timer = LoopInGameThreadWithDelay(isBot and 2000 or 500, function()
+timer = LoopInGameThreadWithDelay(isBot and not eightPages and BOT_UPDATE_MS or isBot and 2000 or 500, function()
     local world = ue.GetWorld()
     if not world:IsValid() then return end
     local name = world:GetFullName()
@@ -79,20 +84,42 @@ timer = LoopInGameThreadWithDelay(isBot and 2000 or 500, function()
         return
     end
 
-    local rotation = pawn:K2_GetActorRotation()
+    local position = pawn:K2_GetActorLocation()
+    local now = ue.GetGameplayStatics():GetRealTimeSeconds(world)
     if not start then
-        start = pawn:K2_GetActorLocation()
-        local heading = math.rad(rotation.Yaw)
+        start = { X = position.X, Y = position.Y, Z = position.Z }
+        local heading = math.rad(pawn:K2_GetActorRotation().Yaw)
         forwardX, forwardY = math.cos(heading), math.sin(heading)
+        lastMoveAt, waypointSince = now, now
+        controller:StartMatch()
+        controller:ResetIgnoreMoveInput()
+        pawn.CharacterMovement.MaxWalkSpeed = WALK_SPEED
+        print("[LocalCoopBot] Walking with character movement, collision and gravity.\n")
     end
 
-    local target = {
-        X = start.X + 330 * forwardX - side * 125 * forwardY,
-        Y = start.Y + 330 * forwardY + side * 125 * forwardX,
-        Z = start.Z + 30,
-    }
-    side = -side
-    if pawn:K2_TeleportTo(target, rotation) then
-        print(string.format("[LocalCoopBot] Moved to (%.2f, %.2f, %.2f)\n", target.X, target.Y, target.Z))
+    local forward, side = WALK_ROUTE[waypoint][1], WALK_ROUTE[waypoint][2]
+    local dx = start.X + forward * forwardX - side * forwardY - position.X
+    local dy = start.Y + forward * forwardY + side * forwardX - position.Y
+    local distance = math.sqrt(dx * dx + dy * dy)
+    if distance < 35 or now - waypointSince >= 6 then
+        waypoint = waypoint % #WALK_ROUTE + 1
+        waypointSince = now
+        return
+    end
+
+    local elapsed = math.min(math.max(now - lastMoveAt, 0), 0.1)
+    lastMoveAt = now
+    local yaw = pawn:K2_GetActorRotation().Yaw
+    local targetYaw = math.deg(math.atan(dy, dx))
+    local turn = (targetYaw - yaw + 180) % 360 - 180
+    yaw = yaw + math.max(-120 * elapsed, math.min(120 * elapsed, turn))
+    local rotation = { Pitch = 0, Yaw = yaw, Roll = 0 }
+    controller:SetControlRotation(rotation)
+    pawn:K2_SetActorRotation(rotation, false)
+    pawn:AddMovementInput({ X = dx / distance, Y = dy / distance, Z = 0 }, 1, true)
+    if now >= nextWalkLog then
+        nextWalkLog = now + 2
+        print(string.format("[LocalCoopBot] Walking at (%.2f, %.2f, %.2f), waypoint=%d, grounded=%s\n",
+            position.X, position.Y, position.Z, waypoint, tostring(pawn.CharacterMovement:IsMovingOnGround())))
     end
 end)

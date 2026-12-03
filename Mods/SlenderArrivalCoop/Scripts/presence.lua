@@ -1,10 +1,41 @@
 local ue = require("UEHelpers")
 local avatar = require("avatar")
+local motion = require("motion")
 local presence = {}
 local MAX_PACKET_BYTES = 256
 local UPDATE_MS = 100
-local PEER_TIMEOUT_TICKS = 15
+local RENDER_MS = 16
+local PEER_TIMEOUT_SECONDS = 1.5
 local SPAWN_TIMEOUT_TICKS = 300
+local DEFAULT_CAPSULE_HALF_HEIGHT = 160
+
+local function readCapsuleState(pawn)
+    local halfHeight = DEFAULT_CAPSULE_HALF_HEIGHT
+    local capsule = pawn and pawn.CapsuleComponent
+    if capsule and capsule.GetScaledCapsuleHalfHeight then
+        local ok, value = pcall(function() return capsule:GetScaledCapsuleHalfHeight() end)
+        value = tonumber(value)
+        if ok and value and value >= 1 and value <= 1000 then halfHeight = value end
+    end
+    local crouched = false
+    if pawn then
+        crouched = pawn.bIsCrouched == true or pawn.bIsCrouched == 1
+        if not crouched and pawn.IsCrouched then
+            local ok, value = pcall(function() return pawn:IsCrouched() end)
+            crouched = ok and value == true
+        end
+    end
+    return halfHeight, crouched
+end
+
+local function finiteNumber(value, minimum, maximum)
+    local number = tonumber(value)
+    if not number or number ~= number or number == math.huge or number == -math.huge
+        or number < minimum or number > maximum then
+        return
+    end
+    return number
+end
 
 local function readPose(path)
     local file = io.open(path, "rb")
@@ -13,15 +44,29 @@ local function readPose(path)
     file:close()
     if not packet or #packet > MAX_PACKET_BYTES then return end
 
-    local map, x, y, z, yaw, active = packet:match("^SAC2\t%d+\t(/Game/Maps/Slender/[%w_]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([01])\n$")
+    local map, x, y, z, yaw, active, capsuleHalfHeight, crouched = packet:match(
+        "^SAC2\t%d+\t(/Game/Maps/Slender/[%w_]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([01])\t([^\t]+)\t([01])\n$")
+    local hasPeerState = map ~= nil
+    if not map then
+        map, x, y, z, yaw, active = packet:match(
+            "^SAC2\t%d+\t(/Game/Maps/Slender/[%w_]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([01])\n$")
+    end
     if not map then
         map, x, y, z = packet:match("^SAC1\t%d+\t(/Game/Maps/Slender/[%w_]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\n$")
     end
-    x, y, z = tonumber(x), tonumber(y), tonumber(z)
-    yaw = tonumber(yaw)
-    if map and x and y and z and math.abs(x) <= 1e7 and math.abs(y) <= 1e7 and math.abs(z) <= 1e7 then
-        return packet, map, { X = x, Y = y, Z = z }, yaw and math.abs(yaw) <= 360 and yaw, active == "1"
+    x, y, z = finiteNumber(x, -1e7, 1e7), finiteNumber(y, -1e7, 1e7), finiteNumber(z, -1e7, 1e7)
+    if not (map and x and y and z) then return end
+    if hasPeerState then
+        yaw = finiteNumber(yaw, -360, 360)
+        capsuleHalfHeight = finiteNumber(capsuleHalfHeight, 1, 1000)
+        if not yaw or not capsuleHalfHeight then return end
+        return packet, map, { X = x, Y = y, Z = z }, yaw, active == "1", capsuleHalfHeight, crouched == "1"
     end
+    if yaw then
+        yaw = finiteNumber(yaw, -360, 360)
+        if not yaw then return end
+    end
+    return packet, map, { X = x, Y = y, Z = z }, yaw, active == "1", DEFAULT_CAPSULE_HALF_HEIGHT, false
 end
 
 local function matchInProgress(gameState)
@@ -37,7 +82,8 @@ function presence.start(directory, getPlayerAndWorld, spawnMarker, log)
     local peerMarker, peerWorld
     local peerAvatar, avatarFailed
     local peerOutfit = os.getenv("SLENDER_COOP_ROLE") == "host" and "guest" or "host"
-    local idleTicks = 0
+    local peerMotion = motion.new()
+    local lastPeerAt, renderPawn, renderWorld
     local openFailed = false
     local pendingSpawn
 
@@ -49,6 +95,9 @@ function presence.start(directory, getPlayerAndWorld, spawnMarker, log)
             peerMarker:K2_DestroyActor()
         end
         peerMarker, peerWorld = nil, nil
+        lastPeerAt, renderPawn, renderWorld = nil, nil, nil
+        peerMotion = motion.new()
+        avatarFailed = nil
     end
 
     local function followHost(pawn, map, gameState, active, anchor, yaw)
@@ -88,7 +137,7 @@ function presence.start(directory, getPlayerAndWorld, spawnMarker, log)
     end
 
     local function update()
-        local packet, peerMap, spot, peerYaw, peerActive = readPose(incoming)
+        local packet, peerMap, spot, peerYaw, peerActive, peerCapsuleHalfHeight, peerCrouched = readPose(incoming)
         local fresh = packet and packet ~= lastPacket
         if fresh then lastPacket = packet end
 
@@ -100,7 +149,7 @@ function presence.start(directory, getPlayerAndWorld, spawnMarker, log)
         end
 
         local worldAddress = world:GetAddress()
-        if peerMarker and (peerWorld ~= worldAddress or not peerMarker:IsValid()) then clearPeer() end
+        if peerWorld and peerWorld ~= worldAddress then clearPeer() end
         if fresh and peerMap ~= map then clearPeer() end
 
         local gameState = world.GameState
@@ -109,12 +158,14 @@ function presence.start(directory, getPlayerAndWorld, spawnMarker, log)
         followHost(pawn, map, gameState, active, anchor, peerYaw)
 
         local position = pawn:K2_GetActorLocation()
+        local capsuleHalfHeight, crouched = readCapsuleState(pawn)
         local file = io.open(outgoing, "wb")
         if file then
             sequence = sequence + 1
             local yaw = pawn:K2_GetActorRotation().Yaw
-            file:write(string.format("SAC2\t%d\t%s\t%.3f\t%.3f\t%.3f\t%.3f\t%d\n",
-                sequence, map, position.X, position.Y, position.Z, yaw, active and 1 or 0))
+            file:write(string.format("SAC2\t%d\t%s\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%.3f\t%d\n",
+                sequence, map, position.X, position.Y, position.Z, yaw, active and 1 or 0,
+                capsuleHalfHeight, crouched and 1 or 0))
             file:close()
             openFailed = false
         elseif not openFailed then
@@ -122,30 +173,61 @@ function presence.start(directory, getPlayerAndWorld, spawnMarker, log)
             openFailed = true
         end
 
-        if not fresh then
-            if peerMarker then
-                idleTicks = idleTicks + 1
-                if idleTicks >= PEER_TIMEOUT_TICKS then
-                    clearPeer()
-                    log("Peer marker removed after timeout.")
-                end
-            end
+        local now = ue.GetGameplayStatics():GetRealTimeSeconds(world)
+        if fresh and peerMap == map then
+            motion.push(peerMotion, spot, peerYaw, now, peerCapsuleHalfHeight, peerCrouched)
+            lastPeerAt = now
+            peerWorld, renderPawn, renderWorld = worldAddress, pawn, world
+        elseif lastPeerAt and now - lastPeerAt >= PEER_TIMEOUT_SECONDS then
+            clearPeer()
+            log("Peer marker removed after timeout.")
+        end
+    end
+
+    local function renderPeer()
+        if not lastPeerAt then return end
+        if not renderPawn:IsValid() or not renderWorld:IsValid()
+            or renderPawn:GetWorld():GetAddress() ~= peerWorld then
+            clearPeer()
             return
         end
-        idleTicks = 0
-        if peerMap ~= map then return end
+        local now = ue.GetGameplayStatics():GetRealTimeSeconds(renderWorld)
+        if now - lastPeerAt >= PEER_TIMEOUT_SECONDS then
+            clearPeer()
+            log("Peer marker removed after timeout.")
+            return
+        end
+        local spot, peerYaw = motion.sample(peerMotion, now)
+        if not spot then return end
+        local peerCapsuleHalfHeight = spot.CapsuleHalfHeight or DEFAULT_CAPSULE_HALF_HEIGHT
+        local peerCrouched = spot.Crouched == true
 
         if not avatarFailed then
             local ok, failure = pcall(function()
-                local feet = { X = spot.X, Y = spot.Y, Z = spot.Z - pawn.CapsuleComponent:GetScaledCapsuleHalfHeight() }
+                local feet = {
+                    X = spot.X,
+                    Y = spot.Y,
+                    Z = spot.Z - (peerCapsuleHalfHeight or DEFAULT_CAPSULE_HALF_HEIGHT),
+                }
                 local facing = { Pitch = 0, Yaw = peerYaw or 0, Roll = 0 }
                 if peerAvatar and peerAvatar.actor:IsValid() then
-                    avatar.update(peerAvatar, feet, facing)
+                    avatar.update(peerAvatar, feet, facing, peerCrouched, math.max(0, now - (peerAvatar.renderAt or now)))
+                    peerAvatar.renderAt = now
                 else
-                    local model, reason = avatar.spawn(world, feet, facing, peerOutfit)
+                    local model, reason = avatar.spawn(
+                        renderWorld, feet, facing, peerOutfit, peerCrouched, log)
                     if not model then error(reason) end
                     peerAvatar = model
-                    log("Peer avatar spawned in " .. map .. ".")
+                    peerAvatar.renderAt = now
+                    log("Peer avatar spawned in " .. renderWorld:GetFullName() .. ".")
+                    if model.native then
+                        log(model.pose and "Peer avatar uses the native Kate mesh with procedural bone animation."
+                            or "Peer avatar uses the native Kate mesh and animation assets.")
+                    elseif model.nativeFailure then
+                        log("Native Kate mesh unavailable; using procedural fallback: " .. model.nativeFailure)
+                    else
+                        log("Peer avatar uses the procedural model.")
+                    end
                 end
             end)
             if not ok then
@@ -155,32 +237,36 @@ function presence.start(directory, getPlayerAndWorld, spawnMarker, log)
             end
         end
 
-        spot.Z = spot.Z + 110
+        spot = peerAvatar and avatar.markerPosition(peerAvatar) or { X = spot.X, Y = spot.Y, Z = spot.Z + 110 }
+        local position = renderPawn:K2_GetActorLocation()
         local yaw = math.deg(math.atan(position.Y - spot.Y, position.X - spot.X))
         local rotation = { Pitch = 0, Yaw = yaw, Roll = 0 }
-        if peerMarker then
+        if peerMarker and peerMarker:IsValid() then
             peerMarker:K2_SetActorLocationAndRotation(spot, rotation, false, {}, true)
         else
             local failure
-            peerMarker, failure = spawnMarker(world, spot, rotation, "COOP PEER", peerAvatar and 18 or 32)
+            peerMarker, failure = spawnMarker(renderWorld, spot, rotation, "COOP PEER", peerAvatar and 18 or 32)
             if not peerMarker then error(failure) end
-            peerWorld = worldAddress
-            log(string.format("Peer marker spawned in %s at (%.2f, %.2f, %.2f)", map, spot.X, spot.Y, spot.Z))
+            log(string.format("Peer marker spawned in %s at (%.2f, %.2f, %.2f)",
+                renderWorld:GetFullName(), spot.X, spot.Y, spot.Z))
         end
         -- The timer above also handles a paused world, where lifespan does not advance.
         peerMarker:SetLifeSpan(3)
     end
 
-    local timer
-    timer = LoopInGameThreadWithDelay(UPDATE_MS, function()
-        local ok, failure = pcall(update)
+    local updateTimer, renderTimer
+    local function guarded(action)
+        local ok, failure = pcall(action)
         if not ok then
-            CancelDelayedAction(timer)
+            CancelDelayedAction(updateTimer)
+            CancelDelayedAction(renderTimer)
             pendingSpawn = nil
             log("Presence sync stopped: " .. tostring(failure))
             clearPeer()
         end
-    end)
+    end
+    updateTimer = LoopInGameThreadWithDelay(UPDATE_MS, function() guarded(update) end)
+    renderTimer = LoopInGameThreadWithDelay(RENDER_MS, function() guarded(renderPeer) end)
     log("Presence sync enabled for " .. directory)
     return function(map)
         pendingSpawn = { map = map, remaining = SPAWN_TIMEOUT_TICKS }

@@ -1,4 +1,6 @@
 local avatar = {}
+local skeletalPose = require("skeletal_pose")
+local terrain = require("terrain")
 
 local OUTER_RING = {
     { 1, 0.55 }, { 0.55, 1 }, { -0.55, 1 }, { -1, 0.55 },
@@ -23,6 +25,184 @@ local COMMON = {
     leather = { R = 0.09, G = 0.06, B = 0.05, A = 1 },
     metal = { R = 0.34, G = 0.39, B = 0.40, A = 1 },
 }
+-- The player's eyes are 290 units above the floor; Kate's unscaled crown is 104.6.
+local NATIVE_KATE_SCALE = 3.0
+local NATIVE_KATE_YAW_OFFSET = -90
+local PEER_MODEL = os.getenv("SLENDER_COOP_PEER_MODEL") or "procedural"
+
+local function isValid(object)
+    if not object then return false end
+    local ok, valid = pcall(function() return object:IsValid() end)
+    return ok and valid == true
+end
+
+local function appendPath(paths, path)
+    if path and path ~= "" then paths[#paths + 1] = path end
+end
+
+local function assetPaths(environmentName, defaults)
+    local paths = {}
+    appendPath(paths, os.getenv(environmentName))
+    for _, path in ipairs(defaults) do appendPath(paths, path) end
+    return paths
+end
+
+-- The environment override lets a game build use its exact cooked path without
+-- changing the mod. The remaining paths cover the 3.0 46992 content layout.
+local MESH_PATHS = assetPaths("SLENDER_COOP_PEER_MESH", {
+    "/Game/Art/Characters/Slender/Kate/sk_Kate_mixamo.sk_Kate_mixamo",
+})
+local ANIMATION_PATHS = {
+    idle = assetPaths("SLENDER_COOP_PEER_IDLE_ANIM", {
+    }),
+    walk = assetPaths("SLENDER_COOP_PEER_WALK_ANIM", {
+    }),
+    crouch = assetPaths("SLENDER_COOP_PEER_CROUCH_ANIM", {
+        "/Game/Art/Characters/Slender/Kate/Kate_Crouching_Idle_Anim_mixamo_com.Kate_Crouching_Idle_Anim_mixamo_com",
+    }),
+}
+
+local function lookupAsset(path)
+    local ok, asset = pcall(StaticFindObject, path)
+    if ok and isValid(asset) then return asset end
+    local loaded, result = pcall(LoadAsset, path)
+    if loaded and isValid(result) then return result end
+    ok, asset = pcall(StaticFindObject, path)
+    if ok and isValid(asset) then return asset end
+end
+
+local function sameSkeleton(meshAsset, animation)
+    -- Compare loaded assets: component mesh getters may return opaque UE4SS wrappers.
+    local meshSkeletonOk, meshSkeleton = pcall(function() return meshAsset.Skeleton end)
+    local animationSkeletonOk, animationSkeleton = pcall(function() return animation.Skeleton end)
+    if not meshSkeletonOk or not animationSkeletonOk or not isValid(meshSkeleton) or not isValid(animationSkeleton) then
+        return false
+    end
+    local meshNameOk, meshName = pcall(function() return meshSkeleton:GetFullName() end)
+    local animationNameOk, animationName = pcall(function() return animationSkeleton:GetFullName() end)
+    return meshNameOk and animationNameOk and meshName == animationName
+end
+
+local function findAsset(paths, mesh)
+    for _, path in ipairs(paths) do
+        local asset = lookupAsset(path)
+        if asset and (not mesh or sameSkeleton(mesh, asset)) then return asset end
+    end
+end
+
+local function setNativeAnimation(model, key)
+    if not model.animations[key] then key = "idle" end
+    if model.animationKey == key then return end
+    local animation = model.animations[key]
+    assert(isValid(animation), "native peer has no compatible idle animation")
+    model.mesh:SetAnimationMode(1, false)
+    model.mesh:PlayAnimation(animation, true)
+    model.animationKey = key
+end
+
+local function nativeRotation(rotation, yawOffset)
+    return {
+        Pitch = rotation.Pitch or 0,
+        Yaw = (rotation.Yaw or 0) + yawOffset,
+        Roll = rotation.Roll or 0,
+    }
+end
+
+local function spawnNative(world, feet, rotation, crouched, log)
+    local class = StaticFindObject("/Script/Engine.SkeletalMeshActor")
+    local asset = findAsset(MESH_PATHS)
+    if not isValid(class) or not isValid(asset) then
+        return nil, "Kate skeletal mesh was not found"
+    end
+    local animations = {}
+    for key, paths in pairs(ANIMATION_PATHS) do
+        if #paths > 0 then animations[key] = findAsset(paths, asset) end
+    end
+    local useClips = isValid(animations.idle) and isValid(animations.walk)
+    -- Kate's reference pose faces -Y; the procedural avatar faces actor +X.
+    local yawOffset = useClips and NATIVE_KATE_YAW_OFFSET or 90
+
+    local actor
+    local ok, failure = pcall(function()
+        actor = world:SpawnActor(class, feet, nativeRotation(rotation, yawOffset))
+        assert(isValid(actor), "could not create the native peer actor")
+        actor:SetLifeSpan(3)
+        actor:SetActorEnableCollision(false)
+        if actor.RootComponent and actor.RootComponent:IsValid() then actor.RootComponent:SetMobility(2) end
+
+        local mesh = actor.SkeletalMeshComponent
+        assert(isValid(mesh), "native peer actor has no skeletal mesh component")
+        local pose, ground
+        if useClips then
+            mesh:SetSkeletalMeshAsset(asset)
+            mesh:SetRelativeScale3D({ X = NATIVE_KATE_SCALE, Y = NATIVE_KATE_SCALE, Z = NATIVE_KATE_SCALE })
+        else
+            mesh:SetVisibility(false, true)
+            mesh = actor:AddComponentByClass(StaticFindObject("/Script/Engine.PoseableMeshComponent"), false, {
+                Translation = { X = 0, Y = 0, Z = 0 }, Rotation = { X = 0, Y = 0, Z = 0, W = 1 },
+                Scale3D = { X = NATIVE_KATE_SCALE, Y = NATIVE_KATE_SCALE, Z = NATIVE_KATE_SCALE },
+            }, false)
+            assert(isValid(mesh), "could not create Kate poseable mesh component")
+            mesh:SetSkinnedAssetAndUpdate(asset, true)
+            mesh:SetComponentTickEnabled(true)
+            ground = terrain.new(world, actor, NATIVE_KATE_SCALE)
+            terrain.update(ground, feet, (rotation.Yaw or 0) + yawOffset, 0)
+            pose = skeletalPose.bind(mesh, NATIVE_KATE_SCALE / 1.75,
+                function(side, target) return terrain.sample(ground, side, target) end)
+        end
+        mesh:SetVisibility(true, true)
+        local model = {
+            actor = actor,
+            mesh = mesh,
+            asset = asset,
+            animations = animations,
+            native = true,
+            feet = feet,
+            phase = 0,
+            animationKey = nil,
+            pose = pose,
+            terrain = ground,
+            nativeYawOffset = yawOffset,
+            yaw = rotation.Yaw or 0,
+        }
+        if pose then
+            skeletalPose.update(pose, 0, crouched == true)
+            model.animationKey = crouched and "crouch" or "idle"
+        else
+            setNativeAnimation(model, crouched and "crouch" or "idle")
+        end
+        return model
+    end)
+    if not ok then
+        if actor and actor:IsValid() then actor:K2_DestroyActor() end
+        return nil, tostring(failure)
+    end
+    local model = failure
+    if log then
+        -- Optional diagnostics must not replace a successfully created native actor.
+        pcall(function()
+            local meshName = "unknown"
+            pcall(function() meshName = asset:GetFullName() end)
+            local materialSlots = "unknown"
+            if model.mesh.GetNumMaterials then
+                local materialOk, count = pcall(function() return model.mesh:GetNumMaterials() end)
+                if materialOk then materialSlots = tostring(count) end
+            end
+            log("Native peer mesh " .. tostring(meshName) .. " loaded with " .. materialSlots .. " material slots.")
+            if model.pose then
+                log("Native peer uses procedural bone animation: standing idle, walk and crouch.")
+                return
+            end
+            for _, key in ipairs({ "idle", "walk", "crouch" }) do
+                local animation = model.animations[key]
+                local name = animation and "unknown" or "missing"
+                if animation then pcall(function() name = animation:GetFullName() end) end
+                log("Native peer " .. key .. " animation: " .. tostring(name))
+            end
+        end)
+    end
+    return model
+end
 
 local function vector(x, y, z)
     return { X = x, Y = y, Z = z }
@@ -142,7 +322,16 @@ local function addPart(actor, componentClass, material, colors, pivot, sections)
     return component
 end
 
-function avatar.spawn(world, feet, rotation, role)
+function avatar.spawn(world, feet, rotation, role, crouched, log)
+    local nativeFailure
+    if PEER_MODEL == "kate" then
+        local ok, native, reason = pcall(spawnNative, world, feet, rotation, crouched, log)
+        if ok and native then return native end
+        nativeFailure = ok and reason or tostring(native)
+    elseif PEER_MODEL ~= "procedural" then
+        nativeFailure = "unknown SLENDER_COOP_PEER_MODEL: " .. PEER_MODEL
+    end
+
     local actor
     local ok, result = pcall(function()
         local actorClass = StaticFindObject("/Script/Engine.StaticMeshActor")
@@ -167,7 +356,13 @@ function avatar.spawn(world, feet, rotation, role)
         local rightArm = addPart(actor, componentClass, material, colors, vector(0, 24, 140), arm(true))
         local leftLeg = addPart(actor, componentClass, material, colors, vector(0, -11, 84), leg())
         local rightLeg = addPart(actor, componentClass, material, colors, vector(0, 11, 84), leg())
-        return { actor = actor, limbs = { leftArm, rightArm, leftLeg, rightLeg }, feet = feet, phase = 0 }
+        return {
+            actor = actor,
+            limbs = { leftArm, rightArm, leftLeg, rightLeg },
+            feet = feet,
+            phase = 0,
+            nativeFailure = nativeFailure,
+        }
     end)
     if not ok then
         if actor and actor:IsValid() then actor:K2_DestroyActor() end
@@ -176,13 +371,36 @@ function avatar.spawn(world, feet, rotation, role)
     return result
 end
 
-function avatar.update(model, feet, rotation)
+function avatar.update(model, feet, rotation, crouched, elapsed)
+    if model.native then
+        rotation = nativeRotation(rotation, model.nativeYawOffset)
+    end
     model.actor:K2_SetActorLocationAndRotation(feet, rotation, false, {}, true)
     model.actor:SetLifeSpan(3)
     local dx, dy = feet.X - model.feet.X, feet.Y - model.feet.Y
     local distance = math.sqrt(dx * dx + dy * dy)
     model.feet = feet
-    if distance > 1 and distance < 160 then
+
+    if model.native then
+        local moving = distance > 0.01 and distance < 1000
+        local key = crouched and "crouch" or moving and "walk" or "idle"
+        if model.pose then
+            local yaw = math.rad(rotation.Yaw or 0)
+            local direction = { X = dx * math.cos(yaw) + dy * math.sin(yaw),
+                Y = -dx * math.sin(yaw) + dy * math.cos(yaw) }
+            local heading = (rotation.Yaw or 0) - model.nativeYawOffset
+            local turn = (heading - (model.yaw or heading) + 180) % 360 - 180
+            terrain.update(model.terrain, feet, rotation.Yaw or 0, elapsed or 1 / 60)
+            skeletalPose.update(model.pose, distance, crouched == true, elapsed, direction, turn)
+            model.yaw = heading
+            model.animationKey = key
+        else
+            setNativeAnimation(model, key)
+        end
+        return
+    end
+
+    if distance > 0.01 and distance < 160 then
         model.phase = (model.phase + distance / 23) % (2 * math.pi)
     else
         model.phase = 0
@@ -199,6 +417,26 @@ function avatar.destroy(model)
         model.actor:SetActorHiddenInGame(true)
         model.actor:K2_DestroyActor()
     end
+end
+
+function avatar.markerPosition(model)
+    if model.native then
+        local ok, position = pcall(function()
+            local crown
+            if model.pose then
+                crown = model.mesh:GetBoneLocationByName(FName("HeadTop_End"), 0)
+            else
+                crown = model.mesh:GetSocketLocation(FName("HeadTop_End"))
+            end
+            local result = { X = crown.X, Y = crown.Y, Z = crown.Z + 24 }
+            for _, value in pairs(result) do
+                assert(type(value) == "number" and value == value and math.abs(value) < 1e8, "invalid crown position")
+            end
+            return result
+        end)
+        if ok then return position end
+    end
+    return { X = model.feet.X, Y = model.feet.Y, Z = model.feet.Z + (model.native and 314 or 180) + 24 }
 end
 
 return avatar
