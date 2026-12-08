@@ -1,7 +1,10 @@
 -- Start the same scene in both local test clients; only the headless peer moves on its own.
 local ue = require("UEHelpers")
-local eightPages = os.getenv("SLENDER_COOP_DEMO_CHAPTER") == "eight-pages"
-local chapter = eightPages and "/Game/Maps/Slender/Level02_TheEightPages" or "/Game/Maps/Slender/Level01_Prologue"
+local selected = os.getenv("SLENDER_COOP_DEMO_CHAPTER")
+local eightPages = selected == "eight-pages"
+local abyss = selected == "abyss"
+local chapter = eightPages and "/Game/Maps/Slender/Level02_TheEightPages"
+    or abyss and "/Game/Maps/Slender/Level03_IntoTheAbyss" or "/Game/Maps/Slender/Level01_Prologue"
 local isBot = os.getenv("SLENDER_COOP_DEMO_BOT") == "1"
 local requestedLevel = false
 local chapterTicks = 0
@@ -40,7 +43,7 @@ local function pickDemoPage(controller)
 end
 
 local timer
-timer = LoopInGameThreadWithDelay(isBot and not eightPages and BOT_UPDATE_MS or isBot and 2000 or 500, function()
+timer = LoopInGameThreadWithDelay(isBot and not eightPages and not abyss and BOT_UPDATE_MS or isBot and 2000 or 500, function()
     local world = ue.GetWorld()
     if not world:IsValid() then return end
     local name = world:GetFullName()
@@ -57,16 +60,17 @@ timer = LoopInGameThreadWithDelay(isBot and not eightPages and BOT_UPDATE_MS or 
     chapterTicks = chapterTicks + 1
     local controller = ue.GetPlayerController()
     if not controller:IsValid() then return end
-    if eightPages and not startedMatch then
+    if (eightPages or abyss) and not startedMatch then
         if chapterTicks < 4 and not isBot then return end
         controller:StartMatch()
         startedMatch = true
         return
     end
 
-    if not isBot then
+    if not isBot or abyss then
         if chapterTicks < 4 then return end
         -- Opening the map directly bypasses the menu code that attaches the camera.
+        if abyss then ue.GetGameplayStatics():SetGamePaused(world, false) end
         controller:SetViewTargetWithBlend(pawn, 0, 0, 0, true)
         local camera = controller.PlayerCameraManager
         if camera and camera:IsValid() then camera:StopCameraFade() end

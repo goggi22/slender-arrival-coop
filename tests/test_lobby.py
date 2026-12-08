@@ -51,7 +51,7 @@ class LobbyTests(unittest.TestCase):
         return worker
 
     def test_invitation_round_trip_and_whitespace(self):
-        for chapter in ("eight-pages", "menu"):
+        for chapter in ("eight-pages", "abyss", "menu"):
             invitation = Invitation("10.10.1.2", 17777, "b" * 32, chapter)
             self.assertEqual(Invitation.decode(" \n" + invitation.encode() + "\n"), invitation)
 

@@ -29,7 +29,7 @@ def main() -> None:
     archive = output / "Slender-Arrival-Coop-Launcher.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         bundle.write(executable, executable.name)
-        for filename in ("Launch-Coop.bat", "README.md", "TODO.md"):
+        for filename in ("Launch-Coop.bat", "README.md", "TODO.md", "docs/into-the-abyss.md"):
             bundle.write(project / filename, filename)
     checksums = "".join(
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"

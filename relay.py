@@ -1,4 +1,4 @@
-"""Forward co-op player, page, and Slender state over a private IPv4 network."""
+"""Forward co-op player, chapter objectives, and enemy state over a private IPv4 network."""
 
 import argparse
 import ipaddress
@@ -109,6 +109,45 @@ def is_slender(packet: bytes) -> bool:
         return False
 
 
+def is_abyss(packet: bytes) -> bool:
+    if not 0 < len(packet) <= MAX_LAYOUT_BYTES or not packet.endswith(b"\n") or b"\r" in packet:
+        return False
+    header, *rows = packet[:-1].split(b"\n")
+    fields = header.split(b"\t")
+    if len(fields) not in (7, 9):
+        return False
+    kind, request, round_id, sequence, mask, phase, caught, *counts = fields
+    if not all(value.isdigit() and 0 < len(value) <= 24 for value in (request, round_id)):
+        return False
+    if int(request) == 0 or not (sequence.isdigit() and 0 < len(sequence) <= 12 and int(sequence) > 0):
+        return False
+    if not (mask.isdigit() and len(mask) <= 3 and int(mask) <= 255):
+        return False
+    if phase not in (b"0", b"1", b"2") or caught not in (b"0", b"1"):
+        return False
+    if kind == b"ABR1":
+        return len(fields) == 7 and not rows
+    if kind != b"ABH1" or len(counts) != 2 or int(round_id) == 0:
+        return False
+    if not all(len(value) == 1 and b"1" <= value <= b"8" for value in counts):
+        return False
+    count, goal = map(int, counts)
+    if len(rows) != count or goal > count or int(mask) >= 1 << count:
+        return False
+    if phase != b"0" and (int(mask).bit_count() < goal or caught == b"1"):
+        return False
+    try:
+        for row in rows:
+            values = [float(field) for field in row.split(b",")]
+            if len(values) != 6 or not all(
+                -limit <= value <= limit for value, limit in zip(values, (1e7, 1e7, 1e7, 360, 360, 360))
+            ):
+                return False
+    except ValueError:
+        return False
+    return True
+
+
 def is_caught(packet: bytes) -> bool:
     if not 0 < len(packet) <= MAX_PACKET_BYTES or not packet.endswith(b"\n"):
         return False
@@ -139,11 +178,11 @@ def is_restart(packet: bytes) -> bool:
         return False
     version, sequence, state = fields
     return (
-        version == b"SLR1"
+        version in (b"SLR1", b"SLR2")
         and sequence.isdigit()
         and 0 < len(sequence) <= 12
         and int(sequence) > 0
-        and state == b"1"
+        and (state == b"1" if version == b"SLR1" else MAP.fullmatch(state) is not None)
     )
 
 
@@ -160,14 +199,15 @@ def relay(
     stop = stop if stop is not None else threading.Event()
     live_channels = {"pose": is_pose, "slender": is_slender, "caught": is_caught, "restart": is_restart}
     outgoing_live = {kind: directory / f"out.{kind}" for kind in live_channels}
-    outgoing_layout = directory / "out.pages"
-    incoming = {kind: directory / f"in.{kind}" for kind in (*live_channels, "pages")}
+    snapshot_channels = {"pages": is_layout, "abyss": is_abyss}
+    outgoing_snapshots = {kind: directory / f"out.{kind}" for kind in snapshot_channels}
+    incoming = {kind: directory / f"in.{kind}" for kind in (*live_channels, *snapshot_channels)}
     ready = directory / "peer.ready"
     last_live = {}
     next_event_send = {}
     pending_incoming = {}
-    last_layout = None
-    next_resend = 0.0
+    last_snapshot = {}
+    next_resend = {}
     next_hello = 0.0
     supplied = channel is not None
     with channel if supplied else socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as channel:
@@ -202,14 +242,15 @@ def relay(
                 except (BlockingIOError, ConnectionError):
                     pass
                 next_hello = now + LAYOUT_RESEND_SECONDS
-            try:
-                packet = read_packet(outgoing_layout, MAX_LAYOUT_BYTES)
-                if (packet != last_layout or now >= next_resend) and is_layout(packet):
-                    channel.send(packet)
-                    last_layout = packet
-                    next_resend = now + LAYOUT_RESEND_SECONDS
-            except (FileNotFoundError, PermissionError, BlockingIOError, ConnectionError):
-                pass
+            for kind, validator in snapshot_channels.items():
+                try:
+                    packet = read_packet(outgoing_snapshots[kind], MAX_LAYOUT_BYTES)
+                    if (packet != last_snapshot.get(kind) or now >= next_resend.get(kind, 0.0)) and validator(packet):
+                        channel.send(packet)
+                        last_snapshot[kind] = packet
+                        next_resend[kind] = now + LAYOUT_RESEND_SECONDS
+                except (FileNotFoundError, PermissionError, BlockingIOError, ConnectionError):
+                    pass
 
             for _ in range(16):
                 try:
@@ -236,6 +277,8 @@ def relay(
                     pending_incoming["caught"] = packet
                 elif is_restart(packet):
                     pending_incoming["restart"] = packet
+                elif is_abyss(packet):
+                    pending_incoming["abyss"] = packet
             for kind, packet in tuple(pending_incoming.items()):
                 path = incoming[kind]
                 temp = path.with_suffix(f".{kind}.tmp")

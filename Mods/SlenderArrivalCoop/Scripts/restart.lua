@@ -23,7 +23,10 @@ local function writePacket(path, packet)
 end
 
 local function parseRequest(packet)
-    local sequence = packet and packet:match("^SLR1\t(%d+)\t1\n$")
+    if not packet then return end
+    local sequence, map = packet:match("^SLR2\t(%d+)\t(/Game/Maps/Slender/[%w_]+)\n$")
+    if sequence and #sequence <= 12 then return tonumber(sequence), map end
+    sequence = packet and packet:match("^SLR1\t(%d+)\t1\n$")
     if sequence and #sequence <= 12 then return tonumber(sequence) end
 end
 
@@ -54,23 +57,22 @@ function restart.start(directory, log)
         if not world:IsValid() then return end
         local address = world:GetAddress()
         local current = chapterOf(world:GetFullName())
+        if current ~= chapter then announceTicks = 0 end
 
         -- Keep repeating the request while the peer loads: the relay only forwards changed packets.
         if announceTicks > 0 then
             announceTicks = announceTicks - 1
             if announceTicks % RESEND_EVERY == 0 then
                 sequence = sequence + 1
-                writePacket(outgoing, string.format("SLR1\t%d\t1\n", sequence))
+                writePacket(outgoing, string.format("SLR2\t%d\t%s\n", sequence, chapter))
             end
         end
         if followTicks > 0 then followTicks = followTicks - 1 end
 
-        local request = parseRequest(readPacket(incoming))
+        local request, requestedMap = parseRequest(readPacket(incoming))
         if request and request > lastSequence and current then
-            if followTicks > 0 then
-                lastSequence = request
-            else
-                lastSequence = request
+            lastSequence = request
+            if (not requestedMap or requestedMap == current) and followTicks == 0 then
                 followTicks = RESEND_TICKS
                 log("The other player restarted the chapter; following them.")
                 reload(current)
@@ -81,7 +83,7 @@ function restart.start(directory, log)
         if current and current == chapter and address ~= worldAddress and followTicks == 0 then
             announceTicks = RESEND_TICKS
             sequence = sequence + 1
-            if writePacket(outgoing, string.format("SLR1\t%d\t1\n", sequence)) then
+            if writePacket(outgoing, string.format("SLR2\t%d\t%s\n", sequence, current)) then
                 log("Chapter was restarted here; the other player will follow.")
             end
         end

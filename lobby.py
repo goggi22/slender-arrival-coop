@@ -38,7 +38,7 @@ class Invitation:
         parts = code.strip().split(":")
         if len(parts) != 5 or parts[0] != "SAC1" or not TOKEN.fullmatch(parts[3]):
             raise ValueError("Вставьте полный код SAC1 из окна хоста.")
-        if parts[4] not in ("eight-pages", "menu"):
+        if parts[4] not in ("eight-pages", "abyss", "menu"):
             raise ValueError("В коде приглашения неизвестная глава. Обновите мод на обоих ПК.")
         try:
             address = private_ipv4(parts[1])

@@ -87,10 +87,10 @@ def start_game(
     ], cwd=game, env=environment, stdout=output, stderr=subprocess.STDOUT if output else None)
 
 
-def launch_local(game: Path, with_bot: bool = False, *, eight_pages: bool = False) -> None:
+def launch_local(game: Path, with_bot: bool = False, *, eight_pages: bool = False, chapter: str | None = None) -> None:
     with_bot = with_bot or eight_pages
     loader = test_loader(game)
-    chapter = "eight-pages" if eight_pages else "prologue" if with_bot else None
+    chapter = chapter or ("eight-pages" if eight_pages else "prologue" if with_bot else None)
 
     run = Path(tempfile.mkdtemp(prefix="local-coop-", dir=game.parent))
     print(f"Local session: {run}", flush=True)
@@ -113,7 +113,9 @@ def launch_local(game: Path, with_bot: bool = False, *, eight_pages: bool = Fals
             games.append(start_game(game, player, "host" if index == 0 else "guest", chapter, graphics, bot=is_bot))
 
         try:
-            if eight_pages:
+            if chapter == "abyss":
+                print("Opening Into the Abyss. Start the generators together and use the lift.", flush=True)
+            elif eight_pages:
                 print("Opening The Eight Pages. The automated player will pick up one shared page.", flush=True)
             elif with_bot:
                 print("Opening the Prologue with an automated second player.", flush=True)
@@ -133,11 +135,10 @@ def launch_local(game: Path, with_bot: bool = False, *, eight_pages: bool = Fals
                 subprocess.run(["taskkill.exe", "/PID", str(games[1].pid), "/T", "/F"], check=False, capture_output=True)
 
 
-def launch_peer(game: Path, role: str, local: tuple[str, int], peer: tuple[str, int]) -> None:
+def launch_peer(game: Path, role: str, local: tuple[str, int], peer: tuple[str, int], chapter: str = "eight-pages") -> None:
     loader = test_loader(game)
     run = Path(tempfile.mkdtemp(prefix="peer-coop-", dir=game.parent))
     player = run / role
-    chapter = "eight-pages"
     prepare_client(loader, player, chapter)
     print(f"Session: {run}. Waiting for {peer[0]}:{peer[1]} (Ctrl+C cancels).", flush=True)
     with ExitStack() as session:
@@ -149,7 +150,7 @@ def launch_peer(game: Path, role: str, local: tuple[str, int], peer: tuple[str, 
             if time.monotonic() >= deadline:
                 raise RuntimeError("Peer did not answer. Check both ZeroTier addresses and the UDP firewall rule.")
             time.sleep(0.25)
-        print("Opening The Eight Pages with your peer.", flush=True)
+        print(f"Opening {chapter} with your peer.", flush=True)
         client = start_game(game, player, role, chapter, ["-WINDOWED", "-ResX=1280", "-ResY=720"])
         while client.poll() is None:
             if relay.poll() is not None:
@@ -164,6 +165,7 @@ def main() -> None:
     parser.add_argument("test_game", type=Path, help="game test copy with UE4SS installed")
     parser.add_argument("--bot", action="store_true", help="one window and an automated second client")
     parser.add_argument("--eight-pages", action="store_true", help="open The Eight Pages and demonstrate one shared pickup")
+    parser.add_argument("--chapter", choices=("prologue", "eight-pages", "abyss"), help="open a chapter directly in both clients")
     parser.add_argument("--role", choices=("host", "guest"), help="start one player over ZeroTier or a private LAN")
     parser.add_argument("--bind", type=private_ipv4, help="your managed IPv4 address")
     parser.add_argument("--peer", type=private_ipv4, help="the other player's managed IPv4 address")
@@ -173,6 +175,8 @@ def main() -> None:
     network_options = (arguments.bind, arguments.peer, arguments.port, arguments.peer_port)
     try:
         game = arguments.test_game.resolve()
+        if arguments.eight_pages and arguments.chapter:
+            parser.error("use --eight-pages or --chapter, not both")
         if arguments.role:
             if arguments.bot or arguments.eight_pages or not arguments.bind or not arguments.peer:
                 parser.error("--role requires --bind and --peer and cannot be combined with a bot test")
@@ -181,11 +185,11 @@ def main() -> None:
             local, peer = (arguments.bind, port), (arguments.peer, peer_port)
             if not (1 <= port <= 65535 and 1 <= peer_port <= 65535) or local == peer:
                 parser.error("use two different endpoints with ports between 1 and 65535")
-            launch_peer(game, arguments.role, local, peer)
+            launch_peer(game, arguments.role, local, peer, arguments.chapter or "eight-pages")
         else:
             if any(option is not None for option in network_options):
                 parser.error("network options require --role host or --role guest")
-            launch_local(game, arguments.bot, eight_pages=arguments.eight_pages)
+            launch_local(game, arguments.bot, eight_pages=arguments.eight_pages, chapter=arguments.chapter)
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError) as failure:

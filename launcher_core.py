@@ -25,7 +25,7 @@ from relay import private_ipv4, relay
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "SlenderArrivalCoop"
 SETTINGS_PATH = DATA_DIR / "coop.ini"
-CHAPTERS = {"eight-pages": "The Eight Pages", "menu": "Главное меню"}
+CHAPTERS = {"eight-pages": "The Eight Pages", "abyss": "Into the Abyss", "menu": "Главное меню"}
 
 
 @dataclass(frozen=True)

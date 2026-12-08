@@ -2,6 +2,8 @@ local ue = require("UEHelpers")
 local slender = {}
 
 local CHAPTER = "World /Game/Maps/Slender/Level02_TheEightPages.Level02_TheEightPages"
+local PROLOGUE_MAP = "/Game/Maps/Slender/Level01_Prologue"
+local ARRIVAL_MAP = "/Game/Maps/Slender/Level05_TheArrival"
 local ENEMY_CLASS = "BP_SlenderMan_Forest_C"
 local ENEMY_PATH = "/Game/Blueprints/AI/Classes/Teleporter/BP_SlenderMan_Forest.BP_SlenderMan_Forest_C"
 local MESH_PATH = "/Game/Art/Characters/Slender/Slenderman/SK_Slender01.SK_Slender01"
@@ -29,11 +31,12 @@ local function readSnapshot(path, round, lastSequence)
     for field in (packet:sub(1, -2) .. "\t"):gmatch("([^\t]*)\t") do
         fields[#fields + 1] = field
     end
-    if fields[1] ~= "SLD1" or fields[2] ~= round or not fields[3] or not fields[3]:match("^%d+$") or #fields[3] > 12 then return end
+    if fields[1] ~= "SLD1" or (round and fields[2] ~= round) or not fields[3]
+        or not fields[3]:match("^%d+$") or #fields[3] > 12 then return end
     local sequence = tonumber(fields[3])
     if sequence <= lastSequence then return end
     local state = fields[4]
-    if state == "0" and #fields == 4 then return sequence end
+    if state == "0" and #fields == 4 then return sequence, nil, fields[2] end
     if (state ~= "1" and state ~= "2") or #fields ~= 10 then return end
 
     local values = {}
@@ -47,7 +50,7 @@ local function readSnapshot(path, round, lastSequence)
         location = { X = values[1], Y = values[2], Z = values[3] },
         rotation = { Pitch = values[4], Yaw = values[5], Roll = values[6] },
         hidden = state == "1",
-    }
+    }, fields[2]
 end
 
 local function sendSnapshot(path, round, sequence, enemy)
@@ -75,11 +78,11 @@ local function readCaught(path, round, lastSequence)
     for field in (packet:sub(1, -2) .. "\t"):gmatch("([^\t]*)\t") do
         fields[#fields + 1] = field
     end
-    if fields[1] ~= "SLK1" or fields[2] ~= round or fields[4] ~= "1" or not fields[3]
+    if fields[1] ~= "SLK1" or (round and fields[2] ~= round) or fields[4] ~= "1" or not fields[3]
         or not fields[3]:match("^%d+$") or #fields[3] > 12 then return end
     local sequence = tonumber(fields[3])
     if sequence <= lastSequence then return end
-    return sequence
+    return sequence, fields[2]
 end
 
 local function sendCaught(path, round, sequence)
@@ -148,11 +151,19 @@ function slender.start(directory, role, pairedRound, log)
     local outgoingCaught = directory .. "/out.caught"
     local incomingCaught = directory .. "/in.caught"
     local nativeEnemies = {}
-    local currentRound, address, proxy, hostEnemy
+    local currentRound, currentMap, address, proxy, hostEnemy
     local sequence, lastSequence, silenceTicks = 0, 0, 0
     local caughtSequence, lastCaughtSequence, caughtApplied = 0, 0, false
     local caughtPending = false
     local attached = false
+
+    local function mapOf(worldName)
+        return worldName and worldName:match("^World (/Game/Maps/Slender/[%w_]+)%.")
+    end
+
+    local function catchOnly(map)
+        return map == PROLOGUE_MAP or map == ARRIVAL_MAP
+    end
 
     local function clearProxy()
         if isValid(proxy) then
@@ -206,19 +217,81 @@ function slender.start(directory, role, pairedRound, log)
         local world = ue.GetWorld()
         if not isValid(world) then return end
         local worldAddress = world:GetAddress()
+        local map = mapOf(world:GetFullName())
+        local isCatchOnly = catchOnly(map)
         local round = world:GetFullName() == CHAPTER and pairedRound() or nil
-        if round ~= currentRound or worldAddress ~= address then
+        if isCatchOnly and (map ~= currentMap or worldAddress ~= address) then
+            if role == "guest" then
+                releaseGuest(worldAddress)
+                if currentMap or address then
+                    os.remove(incoming)
+                    os.remove(incomingCaught)
+                end
+            else
+                os.remove(outgoing)
+                os.remove(outgoingCaught)
+            end
+            currentRound = role == "host" and (tostring(os.time()) .. tostring(worldAddress)) or nil
+            currentMap, address, hostEnemy = map, worldAddress, nil
+            lastSequence, silenceTicks = 0, 0
+            caughtSequence, lastCaughtSequence, caughtApplied = 0, 0, false
+            caughtPending = false
+        elseif not isCatchOnly and (round ~= currentRound or worldAddress ~= address) then
             if role == "guest" then
                 releaseGuest(worldAddress)
             else
                 os.remove(outgoing)
                 os.remove(outgoingCaught)
             end
-            currentRound, address, hostEnemy = round, worldAddress, nil
+            currentRound, currentMap, address, hostEnemy = round, map, worldAddress, nil
             lastSequence, silenceTicks = 0, 0
             caughtSequence, lastCaughtSequence, caughtApplied = 0, 0, false
             caughtPending = false
         end
+        if isCatchOnly then
+            if not currentRound then
+                local received, _, snapshotRound = readSnapshot(incoming, nil, lastSequence)
+                if received then
+                    currentRound = snapshotRound
+                    lastSequence = received
+                end
+            end
+            if not currentRound then return end
+
+            local caughtAt = readCaught(incomingCaught, currentRound, lastCaughtSequence)
+            if caughtAt then
+                lastCaughtSequence = caughtAt
+                if not caughtApplied then
+                    caughtApplied = true
+                    local victim = ue.GetPlayer()
+                    if isValid(victim) and not victim:IsCaught() then
+                        local mirrored, failure = pcall(function() victim:CustomGameOver() end)
+                        log(mirrored and "The other player was caught; showing the same game over here."
+                            or ("Could not mirror the catch: " .. tostring(failure)))
+                    end
+                end
+            end
+
+            if not caughtPending then
+                local victim = ue.GetPlayer()
+                if isValid(victim) and victim:IsCaught() then
+                    caughtPending = true
+                    log("You were caught; the other player will see the same game over.")
+                end
+            end
+            if caughtPending then
+                caughtSequence = caughtSequence + 1
+                sendCaught(outgoingCaught, currentRound, caughtSequence)
+            end
+
+            if role == "host" then
+                sequence = sequence + 1
+                sendSnapshot(outgoing, currentRound, sequence, nil)
+                return
+            end
+            return
+        end
+
         if not round then return end
 
         if role == "host" then
@@ -262,7 +335,12 @@ function slender.start(directory, role, pairedRound, log)
                             if isValid(original.actor) then catcher = original.actor; break end
                         end
                     end
-                    local mirrored, failure = pcall(function() victim:SetCaught(catcher) end)
+                    local mirrored, failure
+                    if catcher then
+                        mirrored, failure = pcall(function() victim:SetCaught(catcher) end)
+                    else
+                        mirrored, failure = false, "no local catcher"
+                    end
                     if not mirrored then
                         mirrored, failure = pcall(function() victim:CustomGameOver() end)
                     end

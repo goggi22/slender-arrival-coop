@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from relay import relay
+from relay import is_restart, relay
 
 
 def eventually(predicate, timeout=4):
@@ -144,6 +144,31 @@ class RelayTests(unittest.TestCase):
         pose = b"SAC2\t7\t/Game/Maps/Slender/Level02_TheEightPages\t1\t2\t100\t45\t1\t45\t1\n"
         (self.host_dir / "out.pose").write_bytes(pose)
         eventually(lambda: contains(self.guest_dir / "in.pose", pose))
+
+    def test_abyss_snapshots_and_requests_retry_lost_datagrams_in_both_directions(self):
+        self.host.drop_first = {b"ABH1"}
+        self.guest.drop_first = {b"ABR1"}
+        self.start_pair()
+        snapshot = b"ABH1\t123\t456\t1\t63\t1\t0\t6\t6\n" + b"100,200,300,0,90,0\n" * 6
+        request = b"ABR1\t123\t456\t1\t32\t1\t0\n"
+        (self.host_dir / "out.abyss").write_bytes(snapshot)
+        (self.guest_dir / "out.abyss").write_bytes(request)
+        eventually(lambda: contains(self.guest_dir / "in.abyss", snapshot)
+                   and contains(self.host_dir / "in.abyss", request))
+        self.assertEqual(self.host.dropped, {b"ABH1"})
+        self.assertEqual(self.guest.dropped, {b"ABR1"})
+
+    def test_scoped_restart_is_validated_and_delivered(self):
+        packet = b"SLR2\t4\t/Game/Maps/Slender/Level03_IntoTheAbyss\n"
+        self.assertTrue(is_restart(packet))
+        for invalid in (
+            b"SLR2\t0\t/Game/Maps/Slender/Level03_IntoTheAbyss\n",
+            b"SLR2\t1\t../../map\n", packet + b"\n", packet.replace(b"\n", b"\r\n"),
+        ):
+            self.assertFalse(is_restart(invalid))
+        self.start_pair()
+        (self.guest_dir / "out.restart").write_bytes(packet)
+        eventually(lambda: contains(self.host_dir / "in.restart", packet))
 
     def test_same_relays_recover_after_full_connection_outage(self):
         self.start_pair()
